@@ -1,0 +1,394 @@
+name: Build Desktop App (Windows, macOS, Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*', '20*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          workspaces: src-tauri
+          key: windows
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate desktop icons
+        run: node scripts/generate-icon.mjs
+
+      - name: Build React frontend (dist)
+        run: npm run build
+
+      - name: Bundle standalone Node backend (dist-server/server.cjs)
+        run: npm run build:server
+
+      - name: Compile Tauri v2 Windows executable (Rust + WebView2)
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Assemble Windows Installer (Setup.exe) and Portable ZIP
+        shell: pwsh
+        run: |
+          $appVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $nodeExe = (Get-Command node).Source
+
+          # 1) Stage clean runtime payload for NSIS Installer (installs into %LOCALAPPDATA%\Muted Noise Media Encoder)
+          $instStage = "release-installer"
+          New-Item -ItemType Directory -Force -Path "$instStage/runtime" | Out-Null
+          Copy-Item "src-tauri/target/release/muted-noise-media-encoder.exe" "$instStage/Muted Noise Media Encoder.exe"
+          Copy-Item $nodeExe "$instStage/runtime/node.exe"
+          Copy-Item "dist-server/server.cjs" "$instStage/runtime/server.cjs"
+          Copy-Item -Recurse "dist" "$instStage/runtime/dist"
+
+          # Ensure NSIS (makensis) is available (windows-2025 runners may not preinstall NSIS)
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis -and (Test-Path "C:\Program Files\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            Write-Host "NSIS not preinstalled — installing via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey!" }
+            $makensis = @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe",
+              (Get-Command makensis -ErrorAction SilentlyContinue).Source
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $makensis) { throw "Could not locate makensis.exe after installation!" }
+
+          & $makensis "/DAPP_VERSION=$appVersion" "installer/windows.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS installer compilation failed!" }
+
+          # 2) Stage Portable ZIP package (includes portable.txt so unzipping to D:\... keeps data local if writable)
+          $portStage = "release-portable/MutedNoiseMediaEncoder"
+          New-Item -ItemType Directory -Force -Path "$portStage/runtime" | Out-Null
+          Copy-Item "$instStage/Muted Noise Media Encoder.exe" "$portStage/Muted Noise Media Encoder.exe"
+          Copy-Item -Recurse "$instStage/runtime/*" "$portStage/runtime/"
+          "Keep this file to store tools/temp/logs/session.json next to the EXE when the folder is writable." | Set-Content "$portStage/portable.txt" -Encoding UTF8
+
+          Compress-Archive -Path "$portStage/*" -DestinationPath "MutedNoiseMediaEncoder-$appVersion-Windows-Portable.zip" -Force
+
+      - name: Upload Windows Installer (.exe) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Windows-Setup
+          path: MutedNoiseMediaEncoder-*-Setup.exe
+          retention-days: 30
+
+      - name: Upload Windows Portable (.zip) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Windows-Portable
+          path: MutedNoiseMediaEncoder-*-Windows-Portable.zip
+          retention-days: 30
+
+  build-macos:
+    name: Build macOS (Apple Silicon & Intel)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          workspaces: src-tauri
+          key: macos
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate desktop icons
+        run: node scripts/generate-icon.mjs
+
+      - name: Build React frontend (dist)
+        run: npm run build
+
+      - name: Bundle standalone Node backend (dist-server/server.cjs)
+        run: npm run build:server
+
+      - name: Compile Tauri v2 macOS binaries (Apple Silicon + Intel)
+        working-directory: src-tauri
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Package macOS .app bundles and .dmg disk images
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -p "require('./package.json').version")
+          NODE_VER=$(node -v)
+
+          package_macos() {
+            local RUST_TARGET="$1"
+            local NODE_ARCH="$2"
+            local ARCH_LABEL="$3"
+
+            local WORK_DIR="release-macos-${ARCH_LABEL}"
+            local APP_DIR="${WORK_DIR}/dmg/Muted Noise Media Encoder.app"
+            rm -rf "${WORK_DIR}"
+            mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/runtime"
+
+            # Download matching official Node.js binary for this macOS architecture
+            local NODE_TAR="node-${NODE_VER}-darwin-${NODE_ARCH}.tar.gz"
+            curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${NODE_TAR}" -o "${WORK_DIR}/${NODE_TAR}"
+            tar -xzf "${WORK_DIR}/${NODE_TAR}" -C "${WORK_DIR}" "node-${NODE_VER}-darwin-${NODE_ARCH}/bin/node"
+            cp "${WORK_DIR}/node-${NODE_VER}-darwin-${NODE_ARCH}/bin/node" "${APP_DIR}/Contents/Resources/runtime/node"
+            chmod +x "${APP_DIR}/Contents/Resources/runtime/node"
+
+            # Copy Tauri binary, icon, server bundle, and frontend dist
+            cp "src-tauri/target/${RUST_TARGET}/release/muted-noise-media-encoder" "${APP_DIR}/Contents/MacOS/muted-noise-media-encoder"
+            chmod +x "${APP_DIR}/Contents/MacOS/muted-noise-media-encoder"
+            cp "src-tauri/icons/icon.icns" "${APP_DIR}/Contents/Resources/icon.icns"
+            cp "dist-server/server.cjs" "${APP_DIR}/Contents/Resources/runtime/server.cjs"
+            cp -R "dist" "${APP_DIR}/Contents/Resources/runtime/dist"
+
+            cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Muted Noise Media Encoder</string>
+            <key>CFBundleDisplayName</key>
+            <string>Muted Noise Media Encoder</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.mutednoise.mediaencoder</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>muted-noise-media-encoder</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+            # Ad-hoc sign the app bundle (required for Apple Silicon execution)
+            codesign --force --deep --sign - "${APP_DIR}"
+
+            # Create drag-to-Applications DMG
+            ln -s /Applications "${WORK_DIR}/dmg/Applications"
+            hdiutil create \
+              -volname "Muted Noise Media Encoder" \
+              -srcfolder "${WORK_DIR}/dmg" \
+              -ov \
+              -format UDZO \
+              "MutedNoiseMediaEncoder-${APP_VERSION}-macOS-${ARCH_LABEL}.dmg"
+          }
+
+          package_macos "aarch64-apple-darwin" "arm64" "AppleSilicon"
+          package_macos "x86_64-apple-darwin" "x64" "Intel"
+
+      - name: Upload macOS Apple Silicon (.dmg) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-macOS-AppleSilicon
+          path: MutedNoiseMediaEncoder-*-macOS-AppleSilicon.dmg
+          retention-days: 30
+
+      - name: Upload macOS Intel (.dmg) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-macOS-Intel
+          path: MutedNoiseMediaEncoder-*-macOS-Intel.dmg
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux (x64 .deb & Portable .tar.gz)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config \
+            build-essential \
+            patchelf
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          workspaces: src-tauri
+          key: linux
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate desktop icons
+        run: node scripts/generate-icon.mjs
+
+      - name: Build React frontend (dist)
+        run: npm run build
+
+      - name: Bundle standalone Node backend (dist-server/server.cjs)
+        run: npm run build:server
+
+      - name: Compile Tauri v2 Linux executable (Rust + WebKitGTK)
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Package Linux .deb installer and Portable .tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -p "require('./package.json').version")
+          NODE_BIN=$(which node)
+
+          # 1) Build Debian/Ubuntu .deb package
+          DEB_STAGE="release-linux-deb"
+          rm -rf "${DEB_STAGE}"
+          mkdir -p \
+            "${DEB_STAGE}/DEBIAN" \
+            "${DEB_STAGE}/usr/bin" \
+            "${DEB_STAGE}/usr/lib/muted-noise-media-encoder/runtime" \
+            "${DEB_STAGE}/usr/share/applications" \
+            "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps"
+
+          cp "src-tauri/target/release/muted-noise-media-encoder" "${DEB_STAGE}/usr/bin/muted-noise-media-encoder"
+          chmod 0755 "${DEB_STAGE}/usr/bin/muted-noise-media-encoder"
+
+          cp "${NODE_BIN}" "${DEB_STAGE}/usr/lib/muted-noise-media-encoder/runtime/node"
+          chmod 0755 "${DEB_STAGE}/usr/lib/muted-noise-media-encoder/runtime/node"
+          cp "dist-server/server.cjs" "${DEB_STAGE}/usr/lib/muted-noise-media-encoder/runtime/server.cjs"
+          cp -R "dist" "${DEB_STAGE}/usr/lib/muted-noise-media-encoder/runtime/dist"
+
+          cp "src-tauri/icons/icon.png" "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/muted-noise-media-encoder.png"
+
+          cat > "${DEB_STAGE}/usr/share/applications/muted-noise-media-encoder.desktop" <<EOF
+          [Desktop Entry]
+          Name=Muted Noise Media Encoder
+          Comment=Local-first SVT-AV1-Tritium, HDR10/Dolby Vision & Audio Media Encoder
+          Exec=/usr/bin/muted-noise-media-encoder
+          Icon=muted-noise-media-encoder
+          Terminal=false
+          Type=Application
+          Categories=AudioVideo;Video;Audio;
+          EOF
+
+          cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
+          Package: muted-noise-media-encoder
+          Version: ${APP_VERSION}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1
+          Maintainer: Muted Noise Media Encoder
+          Description: Muted Noise Media Encoder
+           Local-first desktop video & audio encoder with parallel SVT-AV1-Tritium
+           chunked encoding, Dolby Vision/HDR10+ preservation, 10-bit SDR-to-HDR
+           conversion, audio-only mode, and 60-language UI.
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_STAGE}" "MutedNoiseMediaEncoder-${APP_VERSION}-Linux-x64.deb"
+
+          # 2) Build Linux Portable .tar.gz archive (for Arch, Fedora, openSUSE, Ubuntu, etc.)
+          PORT_ROOT="release-linux-portable"
+          PORT_DIR="${PORT_ROOT}/MutedNoiseMediaEncoder"
+          rm -rf "${PORT_ROOT}"
+          mkdir -p "${PORT_DIR}/runtime"
+
+          cp "src-tauri/target/release/muted-noise-media-encoder" "${PORT_DIR}/muted-noise-media-encoder"
+          chmod 0755 "${PORT_DIR}/muted-noise-media-encoder"
+          cp "${NODE_BIN}" "${PORT_DIR}/runtime/node"
+          chmod 0755 "${PORT_DIR}/runtime/node"
+          cp "dist-server/server.cjs" "${PORT_DIR}/runtime/server.cjs"
+          cp -R "dist" "${PORT_DIR}/runtime/dist"
+          cp "src-tauri/icons/icon.png" "${PORT_DIR}/icon.png"
+          echo "Keep this file to store tools/temp/logs/session.json next to the binary when the folder is writable." > "${PORT_DIR}/portable.txt"
+
+          tar -czf "MutedNoiseMediaEncoder-${APP_VERSION}-Linux-x64-Portable.tar.gz" -C "${PORT_ROOT}" "MutedNoiseMediaEncoder"
+
+      - name: Upload Linux Debian/Ubuntu (.deb) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Linux-DEB
+          path: MutedNoiseMediaEncoder-*-Linux-x64.deb
+          retention-days: 30
+
+      - name: Upload Linux Portable (.tar.gz) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Linux-Portable
+          path: MutedNoiseMediaEncoder-*-Linux-x64-Portable.tar.gz
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release (Windows, macOS, Linux)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

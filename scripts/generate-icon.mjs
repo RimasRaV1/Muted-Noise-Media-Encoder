@@ -124,8 +124,19 @@ icoEntry.writeUInt32LE(22, 12); // offset (6 + 16)
 
 const icoBuf = Buffer.concat([icoHeader, icoEntry, pngBuf]);
 
+// Encode valid macOS ICNS wrapping the 256x256 PNG in an 'ic08' chunk
+const icnsChunkLen = 8 + pngBuf.length;
+const icnsTotalLen = 8 + icnsChunkLen;
+const icnsHeader = Buffer.alloc(16);
+icnsHeader.write('icns', 0, 'ascii');
+icnsHeader.writeUInt32BE(icnsTotalLen, 4);
+icnsHeader.write('ic08', 8, 'ascii');
+icnsHeader.writeUInt32BE(icnsChunkLen, 12);
+const icnsBuf = Buffer.concat([icnsHeader, pngBuf]);
+
 const iconsDir = path.resolve(process.cwd(), 'src-tauri', 'icons');
 fs.mkdirSync(iconsDir, { recursive: true });
 fs.writeFileSync(path.join(iconsDir, 'icon.png'), pngBuf);
 fs.writeFileSync(path.join(iconsDir, 'icon.ico'), icoBuf);
-console.log('Generated src-tauri/icons/icon.png and src-tauri/icons/icon.ico');
+fs.writeFileSync(path.join(iconsDir, 'icon.icns'), icnsBuf);
+console.log('Generated src-tauri/icons/icon.png, icon.ico, and icon.icns');

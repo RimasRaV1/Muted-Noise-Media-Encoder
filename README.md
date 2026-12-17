@@ -1,7 +1,7 @@
 # Muted Noise Media Encoder
 
 **Version:** `2026.12.1`  
-**Platform:** Windows Desktop (Tauri v2 · Rust + WebView2) & Local Web App
+**Platforms:** Windows · macOS (Apple Silicon & Intel) · Linux (Tauri v2 Desktop App)
 
 A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tritium** parallel keyframe-aligned chunked encoding, full **Dolby Vision / HDR10+ / HDR10** preservation, true **10-bit SDR → HDR10/HLG** conversion, **Audio-Only** transcoding, reusable **JSON batch presets**, and a **60-language** interface.
 
@@ -9,8 +9,8 @@ A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tr
 
 ## Key Advantages / Pagrindiniai privalumai
 
-- **Native Desktop App — No `.bat` Files, No Port Conflicts**
-  Built with **Tauri v2 (Rust + WebView2)**. Launches as a single Windows `.exe` with an automatic invisible local engine on a dynamic free port (`127.0.0.1:0`), allowing multiple encoding apps to run side by side without port `3000` collisions.
+- **Native Cross-Platform Desktop App — No `.bat` / Shell Scripts, No Port Conflicts**
+  Built with **Tauri v2** (native WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux). Launches as a native desktop app with an automatic invisible local engine on a dynamic free port (`127.0.0.1:0`), allowing multiple encoding apps to run side by side without port `3000` collisions.
 - **System Tray & Safe Close Dialog**
   Closing the window lets you choose whether to **Stop Encoding & Exit**, **Minimize to System Tray** (continues encoding in the background with live progress tooltip and tray pause/resume), or **Minimize to Taskbar**.
 - **Native Parallel SVT-AV1-Tritium Segmentation & Auto-Resume Checkpoints**
@@ -31,36 +31,48 @@ A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tr
   Displays both **Active Task(s)** (including parallel audio tracks or parallel video segments with live `fps` / speed) and **Overall Progress** in the bottom control bar, plus a full searchable command & error log.
 - **Reusable Batch Presets (`.json`)**
   Export your full encoder setup (video, audio rules, subtitle rules, HDR, filters, container) into a clean `.json` preset file, load presets via button or drag-and-drop anywhere on the window, save to a Quick-Load list, and pin an active preset to auto-apply across batch files.
-- **Portable 1-Click Tool Manager (`./tools/`)**
-  Zero reliance on system `PATH`. Automatically verifies and installs/updates `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix (mkvmerge)`, `dovi_tool`, and `hdr10plus_tool` from official releases into a local writable folder (Windows Defender / Controlled Folder Access friendly).
+- **1-Click Portable Tool Manager (`./tools/`) + Homebrew / System Auto-Detection**
+  Automatically verifies and installs/updates `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix (mkvmerge)`, `dovi_tool`, and `hdr10plus_tool` into a local writable folder. On macOS and Linux, existing Homebrew (`/opt/homebrew/bin`) or package-manager (`/usr/bin`) binaries are also detected automatically.
 - **Queue & Power Management**
-  Reorderable job queue with skip checkboxes, **Prevent Sleep** during encoding, and a 60-second cancellable post-queue **Sleep PC** or **Shut Down PC** action.
+  Reorderable job queue with skip checkboxes, **Prevent Sleep** during encoding (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` on Linux), and a 60-second cancellable post-queue **Sleep** or **Shut Down** action.
 - **60-Language UI with RTL Support**
   Automatic browser/region language detection, smart search & sorting (Smart / Region / A–Z), and full RTL layout support.
 
 ---
 
-## Download & Installation (Windows)
+## Download & Installation
 
-Download the latest version from the **Releases** page:
+Download the latest version for your operating system from the **Releases** page:
 
-- **Windows Installer (`MutedNoiseMediaEncoder-2026.12.1-Setup.exe`)** — Standard per-user Windows installer (no Administrator privileges required, avoids Windows Protected Folder restrictions).
-- **Windows Portable (`MutedNoiseMediaEncoder-2026.12.1-Windows-Portable.zip`)** — Extract to any writable folder and run `Muted Noise Media Encoder.exe` directly.
+### Windows (x64)
+- **Installer (`MutedNoiseMediaEncoder-2026.12.1-Setup.exe`)** — Standard per-user Windows installer (no Administrator privileges required, avoids Windows Protected Folder restrictions).
+- **Portable (`MutedNoiseMediaEncoder-2026.12.1-Windows-Portable.zip`)** — Extract to any writable folder and run `Muted Noise Media Encoder.exe` directly.
 
-On first launch, open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`, `FFprobe`, and optional encoders (`SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool`) in one click.
+### macOS (Apple Silicon & Intel)
+- **Apple Silicon M1/M2/M3/M4 (`MutedNoiseMediaEncoder-2026.12.1-macOS-AppleSilicon.dmg`)**
+- **Intel Mac (`MutedNoiseMediaEncoder-2026.12.1-macOS-Intel.dmg`)**
+- Open the `.dmg`, drag **Muted Noise Media Encoder** into **Applications**, and launch.
+  *(If macOS Gatekeeper warns on first launch of an unsigned build, right-click the app → **Open**, or run `xattr -cr "/Applications/Muted Noise Media Encoder.app"` once in Terminal.)*
+
+### Linux (x64)
+- **Ubuntu / Debian / Mint (`MutedNoiseMediaEncoder-2026.12.1-Linux-x64.deb`)** — Install via `sudo apt install ./MutedNoiseMediaEncoder-2026.12.1-Linux-x64.deb`.
+- **Portable (`MutedNoiseMediaEncoder-2026.12.1-Linux-x64-Portable.tar.gz`)** — Extract anywhere and run `./muted-noise-media-encoder` (works on Fedora, Arch, openSUSE, Ubuntu, etc., with `webkit2gtk-4.1` installed).
+
+### First Launch — Encoding Tools
+Open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`, `FFprobe`, and optional encoders (`SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool`) in one click. On macOS or Linux, tools installed via Homebrew (`brew install ffmpeg mkvtoolnix svt-av1`) or your system package manager (`sudo apt install ffmpeg mkvtoolnix`) are also detected automatically.
 
 ---
 
 ## Lietuviškas aprašymas (Santrauka)
 
-**Muted Noise Media Encoder** — tai moderni Windows darbalaukio (Tauri v2) medijos kodavimo programa be `.bat` failų ir be užimtų prievadų konfliktų.
+**Muted Noise Media Encoder** — tai moderni **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa be `.bat` failų ir be užimtų prievadų konfliktų.
 
 ### Kodėl verta rinktis?
-1. **Tikra Windows programa (`.exe` / Installer / Portable ZIP)** — automatinis nematomas vietinis variklis, nuleidimas į dėklą (System Tray) ir saugus išjungimo dialogas kodavimo metu.
+1. **Tikra darbalaukio programa Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz` su automatiniu nematomu vietiniu varikliu, nuleidimu į dėklą (System Tray) ir saugiu išjungimo dialogu kodavimo metu.
 2. **SVT-AV1-Tritium lygiagretus segmentavimas su tęsimu (Checkpoint)** — skaido vaizdą pagal raktinius kadrus be tarpinių gigabaitų kopijų, koduoja keliais procesais vienu metu ir leidžia tęsti darbą po pauzės ar elektros dingimo.
 3. **Pilnas HDR, Dolby Vision, HDR10+ ir tikras 10-bit SDR → HDR10/HLG** — automatiškai išsaugo Dolby Vision RPU ir HDR10+ metaduomenis kiekvienam segmentui, atlieka aukštos kokybės HDR → SDR (libplacebo/zscale) bei 10 bitų 3D LUT SDR → HDR10 konvertavimą su odos tonų apsauga ir gyva A/B peržiūra.
 4. **Tik garso režimas (`Video Codec: None`)** — leidžia perkoduoti garso failus ar išskirti garso takelius tiesiai į OPUS, M4A, MP3, FLAC, WAV, OGG ar MKA.
 5. **Paketinių nustatymų šablonai (`.json`)** — eksportuokite ir įkelkite (arba tiesiog užtempkite ant lango) nustatymų profilius ir automatiškai taikykite juos visiems naujai įkeliamiems failams.
 6. **StaxRip stiliaus dviejų lygių progreso juosta** — rodo tiek dabar lygiagrečiai vykdomas užduotis (garso takelius ar vaizdo segmentus), tiek bendrą kodavimo progresą.
-7. **Automatinis įrankių diegimas 1 paspaudimu** — `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool` įdiegiami į vietinį `./tools/` aplanką be sisteminio `PATH`.
+7. **Automatinis įrankių diegimas 1 paspaudimu + Homebrew / sistemos atpažinimas** — `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool` įdiegiami į vietinį `./tools/` aplanką arba automatiškai atpažįstami iš macOS/Linux paketų tvarkyklių.
 8. **60 kalbų sąsaja** su išmaniąja paieška ir automatiniu regiono atpažinimu.

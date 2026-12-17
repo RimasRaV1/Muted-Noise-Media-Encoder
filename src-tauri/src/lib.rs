@@ -29,27 +29,38 @@ fn allocate_free_port() -> u16 {
 }
 
 fn resolve_runtime_paths(exe_dir: &PathBuf) -> (PathBuf, PathBuf, PathBuf) {
-    // 1) Portable layout next to Muted Noise Media Encoder.exe:
-    //    ./runtime/node.exe, ./runtime/server.cjs, ./runtime/dist
-    let runtime_dir = exe_dir.join("runtime");
-    let portable_node = if cfg!(target_os = "windows") {
-        runtime_dir.join("node.exe")
-    } else {
-        runtime_dir.join("node")
-    };
-    let portable_server = runtime_dir.join("server.cjs");
-    let portable_dist = runtime_dir.join("dist");
-
-    if portable_node.exists() && portable_server.exists() {
-        return (portable_node, portable_server, portable_dist);
-    }
-
-    // 2) Fallback: system node + local dist-server/server.cjs + dist
-    let node_bin = PathBuf::from(if cfg!(target_os = "windows") {
+    let node_filename = if cfg!(target_os = "windows") {
         "node.exe"
     } else {
         "node"
-    });
+    };
+
+    // Candidate bundled runtime directories:
+    // 1) Next to executable (Windows Installer, Windows Portable, Linux Portable)
+    // 2) macOS .app bundle: Contents/MacOS/<bin> -> Contents/Resources/runtime/
+    // 3) Linux system package (.deb): /usr/lib/muted-noise-media-encoder/runtime/
+    let mut candidate_dirs: Vec<PathBuf> = vec![exe_dir.join("runtime")];
+
+    if let Some(parent) = exe_dir.parent() {
+        candidate_dirs.push(parent.join("Resources").join("runtime"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        candidate_dirs.push(PathBuf::from("/usr/lib/muted-noise-media-encoder/runtime"));
+    }
+
+    for runtime_dir in candidate_dirs {
+        let bundled_node = runtime_dir.join(node_filename);
+        let bundled_server = runtime_dir.join("server.cjs");
+        let bundled_dist = runtime_dir.join("dist");
+        if bundled_node.exists() && bundled_server.exists() {
+            return (bundled_node, bundled_server, bundled_dist);
+        }
+    }
+
+    // Fallback: system node + local dist-server/server.cjs + dist
+    let node_bin = PathBuf::from(node_filename);
     let fallback_server = if exe_dir.join("server.cjs").exists() {
         exe_dir.join("server.cjs")
     } else {
@@ -76,17 +87,51 @@ fn is_dir_writable(dir: &PathBuf) -> bool {
 }
 
 fn resolve_workspace_dir(exe_dir: &PathBuf) -> PathBuf {
-    // 1) Explicit portable mode (ZIP archive ships portable.txt next to .exe) when folder is writable
+    // 1) Explicit portable mode (Windows/Linux portable archive ships portable.txt next to binary)
     if exe_dir.join("portable.txt").exists() && is_dir_writable(exe_dir) {
         return exe_dir.clone();
     }
 
-    // 2) Safe per-user AppData\Local folder — always writable without Admin rights and NOT blocked
-    //    by Windows Program Files ACLs or Windows Defender Controlled Folder Access
+    // 2) Safe per-user application data folder per OS
     #[cfg(target_os = "windows")]
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.trim().is_empty() {
             let app_dir = PathBuf::from(local_app_data).join("Muted Noise Media Encoder");
+            let _ = std::fs::create_dir_all(&app_dir);
+            if is_dir_writable(&app_dir) {
+                return app_dir;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let app_dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Muted Noise Media Encoder");
+            let _ = std::fs::create_dir_all(&app_dir);
+            if is_dir_writable(&app_dir) {
+                return app_dir;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let base_dir = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            });
+        if let Some(base) = base_dir {
+            let app_dir = base.join("muted-noise-media-encoder");
             let _ = std::fs::create_dir_all(&app_dir);
             if is_dir_writable(&app_dir) {
                 return app_dir;
@@ -156,9 +201,9 @@ fn wait_for_port(port: u16, timeout: Duration) -> bool {
 fn kill_sidecar(state: &SidecarState) {
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
-            let pid = child.id();
             #[cfg(target_os = "windows")]
             {
+                let pid = child.id();
                 let mut tk = Command::new("taskkill");
                 tk.args(["/F", "/T", "/PID", &pid.to_string()])
                     .stdin(Stdio::null())
@@ -225,42 +270,47 @@ pub fn run() {
             update_tray_status
         ])
         .setup(|app| {
-            // Build native Windows System Tray icon & menu
-            let open_item = MenuItem::with_id(app, "tray_open", "Atidaryti / Open", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(app, "tray_pause", "Pristabdyti / Tęsti (Pause / Resume)", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "tray_quit", "Baigti ir uždaryti / Exit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &pause_item, &quit_item])?;
+            // Build native System Tray icon & menu (gracefully optional on headless/minimal Linux WMs)
+            if let (Ok(open_item), Ok(pause_item), Ok(quit_item)) = (
+                MenuItem::with_id(app, "tray_open", "Atidaryti / Open", true, None::<&str>),
+                MenuItem::with_id(app, "tray_pause", "Pristabdyti / Tęsti (Pause / Resume)", true, None::<&str>),
+                MenuItem::with_id(app, "tray_quit", "Baigti ir uždaryti / Exit", true, None::<&str>),
+            ) {
+                if let Ok(menu) = Menu::with_items(app, &[&open_item, &pause_item, &quit_item]) {
+                    let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                        .menu(&menu)
+                        .tooltip("Muted Noise Media Encoder")
+                        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                            "tray_open" => restore_main_window(app_handle),
+                            "tray_pause" => {
+                                let _ = app_handle.emit("app://tray-toggle-pause", ());
+                            }
+                            "tray_quit" => {
+                                let state = app_handle.state::<SidecarState>();
+                                kill_sidecar(&state);
+                                app_handle.exit(0);
+                            }
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                restore_main_window(tray.app_handle());
+                            }
+                        });
 
-            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .menu(&menu)
-                .tooltip("Muted Noise Media Encoder")
-                .on_menu_event(|app_handle, event| match event.id.as_ref() {
-                    "tray_open" => restore_main_window(app_handle),
-                    "tray_pause" => {
-                        let _ = app_handle.emit("app://tray-toggle-pause", ());
+                    if let Some(icon) = app.default_window_icon() {
+                        tray_builder = tray_builder.icon(icon.clone());
                     }
-                    "tray_quit" => {
-                        let state = app_handle.state::<SidecarState>();
-                        kill_sidecar(&state);
-                        app_handle.exit(0);
+                    if let Err(err) = tray_builder.build(app) {
+                        eprintln!("System tray unavailable on this desktop session: {}", err);
                     }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        restore_main_window(tray.app_handle());
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+                }
             }
-            let _tray = tray_builder.build(app)?;
 
             // Wait briefly for the hidden backend sidecar, then point WebView2 to http://127.0.0.1:<free_port>
             let state = app.state::<SidecarState>();

@@ -1210,14 +1210,33 @@ export class EncoderEngine {
           windowsHide: true,
         });
       }
-    } else {
-      this.appendLog('info', 'Power', `Power action "${action}" is configured for Windows hosts.`);
+    } else if (process.platform === 'darwin') {
+      if (action === 'shutdown') {
+        const proc = spawn(
+          'osascript',
+          ['-e', 'tell application "System Events" to shut down'],
+          { shell: false }
+        );
+        proc.on('error', () => {});
+      } else if (action === 'sleep') {
+        const proc = spawn('pmset', ['sleepnow'], { shell: false });
+        proc.on('error', () => {});
+      }
+    } else if (process.platform === 'linux') {
+      if (action === 'shutdown') {
+        const proc = spawn('systemctl', ['poweroff'], { shell: false });
+        proc.on('error', () => {});
+      } else if (action === 'sleep') {
+        const proc = spawn('systemctl', ['suspend'], { shell: false });
+        proc.on('error', () => {});
+      }
     }
   }
 
   private enableKeepAwake(): void {
-    if (!IS_WIN || this.keepAwakeProc) return;
-    const psScript = `
+    if (this.keepAwakeProc) return;
+    if (IS_WIN) {
+      const psScript = `
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -1229,12 +1248,36 @@ public class SleepGuard {
 [SleepGuard]::SetThreadExecutionState(0x80000001) | Out-Null
 while ($true) { Start-Sleep -Seconds 30 }
 `;
-    this.keepAwakeProc = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { shell: false, windowsHide: true }
-    );
-    this.appendLog('info', 'Power', 'Windows keep-awake (SetThreadExecutionState) activated.');
+      this.keepAwakeProc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        { shell: false, windowsHide: true }
+      );
+      this.keepAwakeProc.on('error', () => {});
+      this.appendLog('info', 'Power', 'Windows keep-awake (SetThreadExecutionState) activated.');
+    } else if (process.platform === 'darwin') {
+      this.keepAwakeProc = spawn('caffeinate', ['-i', '-s'], { shell: false });
+      this.keepAwakeProc.on('error', () => {
+        this.keepAwakeProc = null;
+      });
+      this.appendLog('info', 'Power', 'macOS keep-awake (caffeinate) activated.');
+    } else if (process.platform === 'linux') {
+      this.keepAwakeProc = spawn(
+        'systemd-inhibit',
+        [
+          '--what=sleep:idle',
+          '--who=Muted Noise Media Encoder',
+          '--why=Media encoding in progress',
+          'sleep',
+          'infinity',
+        ],
+        { shell: false }
+      );
+      this.keepAwakeProc.on('error', () => {
+        this.keepAwakeProc = null;
+      });
+      this.appendLog('info', 'Power', 'Linux keep-awake (systemd-inhibit) activated.');
+    }
   }
 
   private disableKeepAwake(): void {
@@ -1242,7 +1285,7 @@ while ($true) { Start-Sleep -Seconds 30 }
       const proc = this.keepAwakeProc;
       this.keepAwakeProc = null;
       void killProcessTree(proc);
-      this.appendLog('info', 'Power', 'Windows keep-awake released.');
+      this.appendLog('info', 'Power', 'System keep-awake released.');
     }
   }
 

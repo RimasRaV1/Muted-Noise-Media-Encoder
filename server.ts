@@ -115,9 +115,13 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
     }
 
     if (process.platform === 'darwin') {
+      const prompt =
+        kind === 'subtitle'
+          ? 'Muted Noise Media Encoder — Select Subtitle'
+          : 'Muted Noise Media Encoder — Select Media';
       const child = spawn(
         'osascript',
-        ['-e', 'POSIX path of (choose file with prompt "Muted Noise Media Encoder")'],
+        ['-e', `POSIX path of (choose file with prompt "${prompt}")`],
         { shell: false }
       );
       let out = '';
@@ -127,13 +131,30 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
       return;
     }
 
-    // Linux (zenity fallback)
-    const child = spawn('zenity', ['--file-selection', '--title=Muted Noise Media Encoder'], {
-      shell: false,
-    });
+    // Linux: try zenity (GNOME/GTK), then fall back to kdialog (KDE Plasma)
+    const zenityArgs = [
+      '--file-selection',
+      `--title=${kind === 'subtitle' ? 'Muted Noise Media Encoder — Select Subtitle' : 'Muted Noise Media Encoder'}`,
+    ];
+    const child = spawn('zenity', zenityArgs, { shell: false });
     let out = '';
     child.stdout.on('data', (d) => (out += d.toString('utf8')));
-    child.on('error', () => resolve(null));
+    child.on('error', () => {
+      const kd = spawn(
+        'kdialog',
+        [
+          '--getopenfilename',
+          os.homedir(),
+          '--title',
+          kind === 'subtitle' ? 'Muted Noise Media Encoder — Select Subtitle' : 'Muted Noise Media Encoder',
+        ],
+        { shell: false }
+      );
+      let kdOut = '';
+      kd.stdout.on('data', (d) => (kdOut += d.toString('utf8')));
+      kd.on('error', () => resolve(null));
+      kd.on('close', () => resolve(kdOut.trim() || null));
+    });
     child.on('close', () => resolve(out.trim() || null));
   });
 }

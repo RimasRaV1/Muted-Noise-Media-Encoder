@@ -27,6 +27,8 @@ export const LOG_FILE = path.resolve(LOGS_DIR, 'muted_noise_log.txt');
 export const SESSION_FILE = path.resolve(WORKSPACE_ROOT, 'session.json');
 
 export const IS_WIN = process.platform === 'win32';
+export const IS_MAC = process.platform === 'darwin';
+export const IS_LINUX = process.platform === 'linux';
 export const IS_ARM64 = process.arch === 'arm64';
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
@@ -37,6 +39,7 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'codeload.github.com',
   'www.gyan.dev',
   'mkvtoolnix.download',
+  'evermeet.cx',
 ]);
 
 interface ToolSpec {
@@ -49,6 +52,7 @@ interface ToolSpec {
   versionArgs: string[];
   githubRepo?: string;
   assetPatternsWin?: RegExp[];
+  assetPatternsMac?: RegExp[];
   assetPatternsLinux?: RegExp[];
   customInstaller?: 'mkvtoolnix';
 }
@@ -106,6 +110,17 @@ export const TOOL_SPECS: ToolSpec[] = [
           /^Windows_x86[-_]64.*\.(tar\.xz|zip|exe)$/i,
           /(win64|windows.*x64).*\.(tar\.xz|zip|exe)$/i,
         ],
+    assetPatternsMac: IS_ARM64
+      ? [
+          /^macOS_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
+        ]
+      : [
+          /^macOS_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
+        ],
     assetPatternsLinux: IS_ARM64
       ? [/^Linux_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i]
       : [
@@ -141,6 +156,13 @@ export const TOOL_SPECS: ToolSpec[] = [
           /^dovi_tool-.*x86[_-]64.*windows.*\.zip$/i,
           /^dovi_tool-.*(x64|amd64).*windows.*\.zip$/i,
         ],
+    assetPatternsMac: [
+      /^dovi_tool-.*universal-apple-darwin\.tar\.gz$/i,
+      IS_ARM64
+        ? /^dovi_tool-.*(aarch64|arm64)-apple-darwin\.tar\.gz$/i
+        : /^dovi_tool-.*x86[_-]64-apple-darwin\.tar\.gz$/i,
+      /^dovi_tool-.*apple-darwin\.tar\.gz$/i,
+    ],
     assetPatternsLinux: IS_ARM64
       ? [/^dovi_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
       : [
@@ -166,6 +188,13 @@ export const TOOL_SPECS: ToolSpec[] = [
           /^hdr10plus_tool-.*x86[_-]64.*windows.*\.zip$/i,
           /^hdr10plus_tool-.*(x64|amd64).*windows.*\.zip$/i,
         ],
+    assetPatternsMac: [
+      /^hdr10plus_tool-.*universal-apple-darwin\.tar\.gz$/i,
+      IS_ARM64
+        ? /^hdr10plus_tool-.*(aarch64|arm64)-apple-darwin\.tar\.gz$/i
+        : /^hdr10plus_tool-.*x86[_-]64-apple-darwin\.tar\.gz$/i,
+      /^hdr10plus_tool-.*apple-darwin\.tar\.gz$/i,
+    ],
     assetPatternsLinux: IS_ARM64
       ? [/^hdr10plus_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
       : [
@@ -250,13 +279,64 @@ export function getDefaultToolInstallPath(toolId: ToolId): string {
   return target;
 }
 
+function findBinaryInSystemPaths(exeName: string): string | null {
+  if (IS_WIN) return null;
+
+  const candidateDirs = new Set<string>([
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/opt/local/bin',
+  ]);
+  const envPath = process.env.PATH || '';
+  for (const seg of envPath.split(path.delimiter)) {
+    const trimmed = seg.trim();
+    if (trimmed) candidateDirs.add(trimmed);
+  }
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, exeName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // not executable or does not exist
+    }
+  }
+
+  // On macOS, MKVToolNix GUI app bundles mkvmerge inside /Applications/MKVToolNix*.app
+  if (IS_MAC && exeName === 'mkvmerge') {
+    try {
+      const apps = fs.readdirSync('/Applications');
+      for (const appName of apps) {
+        if (/^MKVToolNix.*\.app$/i.test(appName)) {
+          const bundled = path.join('/Applications', appName, 'Contents', 'MacOS', 'mkvmerge');
+          try {
+            fs.accessSync(bundled, fs.constants.X_OK);
+            if (fs.statSync(bundled).isFile()) return bundled;
+          } catch {
+            // continue
+          }
+        }
+      }
+    } catch {
+      // ignore /Applications read error
+    }
+  }
+
+  return null;
+}
+
 export function findToolBinaryPath(toolId: ToolId): string | null {
   const spec = TOOL_SPECS.find((s) => s.id === toolId);
   if (!spec) {
     throw new Error(`Unknown tool id: ${toolId}`);
   }
   const exeName = IS_WIN ? spec.exeWin : spec.exePosix;
-  return findBinaryInToolsDir(exeName, 3);
+  return findBinaryInToolsDir(exeName, 3) ?? findBinaryInSystemPaths(exeName);
 }
 
 export function getToolBinaryPath(toolId: ToolId): string {
@@ -374,7 +454,9 @@ export async function inspectAllTools(): Promise<ToolInfo[]> {
     TOOL_SPECS.map(async (spec): Promise<ToolInfo> => {
       const foundPath = findToolBinaryPath(spec.id);
       const displayRelPath = foundPath
-        ? `./tools/${path.relative(TOOLS_DIR, foundPath).replace(/\\/g, '/')}`
+        ? isPathInsideDir(foundPath, TOOLS_DIR)
+          ? `./tools/${path.relative(TOOLS_DIR, foundPath).replace(/\\/g, '/')}`
+          : foundPath
         : `./tools/${IS_WIN ? spec.exeWin : spec.exePosix}`;
 
       if (!foundPath) {
@@ -556,10 +638,25 @@ async function resolveDownloadAsset(
 ): Promise<{ name: string; url: string; size?: number }> {
   const userAgent = 'MutedNoiseMediaEncoder/1.0';
 
+  if (IS_MAC && (spec.id === 'ffmpeg' || spec.id === 'ffprobe')) {
+    const endpoint =
+      spec.id === 'ffprobe'
+        ? 'https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip'
+        : 'https://evermeet.cx/ffmpeg/getrelease/zip';
+    onProgress('downloading', 5, `Resolving latest macOS static ${spec.name} build from evermeet.cx...`);
+    return {
+      name: `${spec.id}-macos.zip`,
+      url: endpoint,
+    };
+  }
+
   if (spec.customInstaller === 'mkvtoolnix') {
     if (!IS_WIN) {
+      const hint = IS_MAC
+        ? 'On macOS, install via Homebrew ("brew install mkvtoolnix") or install MKVToolNix.app — it will be detected automatically.'
+        : 'On Linux, install via your package manager (e.g. "sudo apt install mkvtoolnix" or "sudo pacman -S mkvtoolnix-cli") — it will be detected automatically.';
       throw new Error(
-        `Automatic portable archive for ${spec.name} is only published for Windows on mkvtoolnix.download; on Linux please install mkvtoolnix via your package manager or place mkvmerge inside ./tools/.`
+        `Automatic portable archive for ${spec.name} is only published for Windows on mkvtoolnix.download. ${hint}`
       );
     }
     onProgress('downloading', 5, 'Checking latest MKVToolNix release on mkvtoolnix.download...');
@@ -591,7 +688,9 @@ async function resolveDownloadAsset(
     Accept: 'application/vnd.github+json',
     'User-Agent': userAgent,
   };
-  const patterns = (IS_WIN ? spec.assetPatternsWin : spec.assetPatternsLinux) ?? [];
+  const patterns =
+    (IS_WIN ? spec.assetPatternsWin : IS_MAC ? spec.assetPatternsMac : spec.assetPatternsLinux) ??
+    [];
 
   type GhRelease = {
     tag_name?: string;
@@ -619,8 +718,13 @@ async function resolveDownloadAsset(
     }
   }
 
+  const osLabel = IS_WIN ? 'Windows' : IS_MAC ? 'macOS' : 'Linux';
+  const extraHint =
+    IS_MAC && spec.id === 'SvtAv1EncApp'
+      ? ' You can install SVT-AV1 via Homebrew ("brew install svt-av1") and it will be detected automatically.'
+      : '';
   throw new Error(
-    `No matching ${IS_WIN ? 'Windows' : 'Linux'} release binary found in ${spec.githubRepo}.`
+    `No matching ${osLabel} release binary found in ${spec.githubRepo}.${extraHint}`
   );
 }
 
@@ -718,6 +822,9 @@ export async function installOrUpdateTool(
       if (!IS_WIN) {
         fs.chmodSync(destPath, 0o755);
       }
+      if (IS_MAC) {
+        await spawnCommand('xattr', ['-d', 'com.apple.quarantine', destPath]).catch(() => {});
+      }
     } else {
       await extractArchiveSafe(archivePath, extractDir);
       // For FFmpeg bundles, install both ffmpeg and ffprobe if present
@@ -744,6 +851,9 @@ export async function installOrUpdateTool(
         fs.copyFileSync(srcFile, dest);
         if (!IS_WIN) {
           fs.chmodSync(dest, 0o755);
+        }
+        if (IS_MAC) {
+          await spawnCommand('xattr', ['-d', 'com.apple.quarantine', dest]).catch(() => {});
         }
       }
     }
