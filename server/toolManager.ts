@@ -1,0 +1,769 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ToolId, ToolInfo } from '../src/types/encoder.ts';
+
+const resolvedWorkspaceRoot = (() => {
+  if (process.env.APP_WORKSPACE_DIR && process.env.APP_WORKSPACE_DIR.trim()) {
+    return path.resolve(process.env.APP_WORKSPACE_DIR.trim());
+  }
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+      return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    }
+  } catch {
+    // Bundled CJS fallback
+  }
+  return process.cwd();
+})();
+
+export const WORKSPACE_ROOT = resolvedWorkspaceRoot;
+export const TOOLS_DIR = path.resolve(WORKSPACE_ROOT, 'tools');
+export const TEMP_DIR = path.resolve(WORKSPACE_ROOT, 'temp');
+export const LOGS_DIR = path.resolve(WORKSPACE_ROOT, 'logs');
+export const LOG_FILE = path.resolve(LOGS_DIR, 'muted_noise_log.txt');
+export const SESSION_FILE = path.resolve(WORKSPACE_ROOT, 'session.json');
+
+export const IS_WIN = process.platform === 'win32';
+export const IS_ARM64 = process.arch === 'arm64';
+
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'codeload.github.com',
+  'www.gyan.dev',
+  'mkvtoolnix.download',
+]);
+
+interface ToolSpec {
+  id: ToolId;
+  name: string;
+  role: string;
+  sourceLabel: string;
+  exeWin: string;
+  exePosix: string;
+  versionArgs: string[];
+  githubRepo?: string;
+  assetPatternsWin?: RegExp[];
+  assetPatternsLinux?: RegExp[];
+  customInstaller?: 'mkvtoolnix';
+}
+
+export const TOOL_SPECS: ToolSpec[] = [
+  {
+    id: 'ffmpeg',
+    name: 'FFmpeg',
+    role: 'Video/Audio decoding, filters, tone mapping, muxing',
+    sourceLabel: 'github.com/BtbN/FFmpeg-Builds',
+    exeWin: 'ffmpeg.exe',
+    exePosix: 'ffmpeg',
+    versionArgs: ['-version'],
+    githubRepo: 'BtbN/FFmpeg-Builds',
+    assetPatternsWin: IS_ARM64
+      ? [/ffmpeg-master-latest-winarm64-gpl\.zip$/i, /ffmpeg-master-latest-win64-gpl\.zip$/i]
+      : [/ffmpeg-master-latest-win64-gpl\.zip$/i],
+    assetPatternsLinux: IS_ARM64
+      ? [/ffmpeg-master-latest-linuxarm64-gpl\.tar\.xz$/i]
+      : [/ffmpeg-master-latest-linux64-gpl\.tar\.xz$/i],
+  },
+  {
+    id: 'ffprobe',
+    name: 'FFprobe',
+    role: 'Stream, HDR, audio channels, subtitle & chapter analysis',
+    sourceLabel: 'github.com/BtbN/FFmpeg-Builds',
+    exeWin: 'ffprobe.exe',
+    exePosix: 'ffprobe',
+    versionArgs: ['-version'],
+    githubRepo: 'BtbN/FFmpeg-Builds',
+    assetPatternsWin: IS_ARM64
+      ? [/ffmpeg-master-latest-winarm64-gpl\.zip$/i, /ffmpeg-master-latest-win64-gpl\.zip$/i]
+      : [/ffmpeg-master-latest-win64-gpl\.zip$/i],
+    assetPatternsLinux: IS_ARM64
+      ? [/ffmpeg-master-latest-linuxarm64-gpl\.tar\.xz$/i]
+      : [/ffmpeg-master-latest-linux64-gpl\.tar\.xz$/i],
+  },
+  {
+    id: 'SvtAv1EncApp',
+    name: 'SVT-AV1-Tritium',
+    role: 'Primary psychovisual AV1 encoder (Uranite/svt-av1-tritium)',
+    sourceLabel: 'github.com/Uranite/svt-av1-tritium',
+    exeWin: 'SvtAv1EncApp.exe',
+    exePosix: 'SvtAv1EncApp',
+    versionArgs: ['--version'],
+    githubRepo: 'Uranite/svt-av1-tritium',
+    assetPatternsWin: IS_ARM64
+      ? [
+          /^Windows_arm64.*\.(tar\.xz|zip|exe)$/i,
+          /^Windows_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
+          /^Windows_x86[-_]64.*\.(tar\.xz|zip|exe)$/i,
+        ]
+      : [
+          /^Windows_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
+          /^Windows_x86[-_]64.*\.(tar\.xz|zip|exe)$/i,
+          /(win64|windows.*x64).*\.(tar\.xz|zip|exe)$/i,
+        ],
+    assetPatternsLinux: IS_ARM64
+      ? [/^Linux_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i]
+      : [
+          /^Linux_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
+          /^Linux_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
+        ],
+  },
+  {
+    id: 'mkvmerge',
+    name: 'MKVToolNix (mkvmerge)',
+    role: 'Matroska muxing for multi-track Opus, PGS/SRT/ASS & Chapters',
+    sourceLabel: 'mkvtoolnix.download',
+    exeWin: 'mkvmerge.exe',
+    exePosix: 'mkvmerge',
+    versionArgs: ['--version'],
+    customInstaller: 'mkvtoolnix',
+  },
+  {
+    id: 'dovi_tool',
+    name: 'dovi_tool',
+    role: 'Dolby Vision RPU extraction & injection',
+    sourceLabel: 'github.com/quietvoid/dovi_tool',
+    exeWin: 'dovi_tool.exe',
+    exePosix: 'dovi_tool',
+    versionArgs: ['--version'],
+    githubRepo: 'quietvoid/dovi_tool',
+    assetPatternsWin: IS_ARM64
+      ? [
+          /^dovi_tool-.*(aarch64|arm64).*windows.*\.zip$/i,
+          /^dovi_tool-.*x86[_-]64.*windows.*\.zip$/i,
+        ]
+      : [
+          /^dovi_tool-.*x86[_-]64.*windows.*\.zip$/i,
+          /^dovi_tool-.*(x64|amd64).*windows.*\.zip$/i,
+        ],
+    assetPatternsLinux: IS_ARM64
+      ? [/^dovi_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
+      : [
+          /^dovi_tool-.*x86[_-]64.*linux.*\.tar\.gz$/i,
+          /^dovi_tool-.*(x64|amd64).*linux.*\.tar\.gz$/i,
+        ],
+  },
+  {
+    id: 'hdr10plus_tool',
+    name: 'hdr10plus_tool',
+    role: 'HDR10+ dynamic metadata JSON extraction',
+    sourceLabel: 'github.com/quietvoid/hdr10plus_tool',
+    exeWin: 'hdr10plus_tool.exe',
+    exePosix: 'hdr10plus_tool',
+    versionArgs: ['--version'],
+    githubRepo: 'quietvoid/hdr10plus_tool',
+    assetPatternsWin: IS_ARM64
+      ? [
+          /^hdr10plus_tool-.*(aarch64|arm64).*windows.*\.zip$/i,
+          /^hdr10plus_tool-.*x86[_-]64.*windows.*\.zip$/i,
+        ]
+      : [
+          /^hdr10plus_tool-.*x86[_-]64.*windows.*\.zip$/i,
+          /^hdr10plus_tool-.*(x64|amd64).*windows.*\.zip$/i,
+        ],
+    assetPatternsLinux: IS_ARM64
+      ? [/^hdr10plus_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
+      : [
+          /^hdr10plus_tool-.*x86[_-]64.*linux.*\.tar\.gz$/i,
+          /^hdr10plus_tool-.*(x64|amd64).*linux.*\.tar\.gz$/i,
+        ],
+  },
+];
+
+export function ensurePortableDirs(): void {
+  fs.mkdirSync(TOOLS_DIR, { recursive: true });
+  fs.mkdirSync(TEMP_DIR, { recursive: true });
+  fs.mkdirSync(LOGS_DIR, { recursive: true });
+}
+
+export function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  if (IS_WIN) {
+    const tLow = resolvedTarget.toLowerCase();
+    const bLow = resolvedBase.toLowerCase();
+    return tLow === bLow || tLow.startsWith(bLow + path.sep);
+  }
+  return (
+    resolvedTarget === resolvedBase ||
+    resolvedTarget.startsWith(resolvedBase + path.sep)
+  );
+}
+
+/**
+ * Searches ./tools/ and nested subdirectories (up to maxDepth) for a tool binary.
+ * Matches exact filename first, then case-insensitive fallback.
+ */
+function findBinaryInToolsDir(expectedName: string, maxDepth = 3): string | null {
+  if (!fs.existsSync(TOOLS_DIR)) return null;
+
+  const directPath = path.resolve(TOOLS_DIR, expectedName);
+  if (isPathInsideDir(directPath, TOOLS_DIR) && fs.existsSync(directPath)) {
+    try {
+      if (fs.statSync(directPath).isFile()) return directPath;
+    } catch {
+      // ignore stat errors
+    }
+  }
+
+  const targetLower = expectedName.toLowerCase();
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: TOOLS_DIR, depth: 0 }];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.resolve(current.dir, entry.name);
+      if (!isPathInsideDir(fullPath, TOOLS_DIR)) continue;
+      if (entry.isFile() && entry.name.toLowerCase() === targetLower) {
+        return fullPath;
+      }
+      if (entry.isDirectory() && current.depth < maxDepth) {
+        queue.push({ dir: fullPath, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return null;
+}
+
+export function getDefaultToolInstallPath(toolId: ToolId): string {
+  const spec = TOOL_SPECS.find((s) => s.id === toolId);
+  if (!spec) {
+    throw new Error(`Unknown tool id: ${toolId}`);
+  }
+  const exeName = IS_WIN ? spec.exeWin : spec.exePosix;
+  const target = path.resolve(TOOLS_DIR, exeName);
+  if (!isPathInsideDir(target, TOOLS_DIR)) {
+    throw new Error('Resolved tool path escaped ./tools/ directory');
+  }
+  return target;
+}
+
+export function findToolBinaryPath(toolId: ToolId): string | null {
+  const spec = TOOL_SPECS.find((s) => s.id === toolId);
+  if (!spec) {
+    throw new Error(`Unknown tool id: ${toolId}`);
+  }
+  const exeName = IS_WIN ? spec.exeWin : spec.exePosix;
+  return findBinaryInToolsDir(exeName, 3);
+}
+
+export function getToolBinaryPath(toolId: ToolId): string {
+  return findToolBinaryPath(toolId) ?? getDefaultToolInstallPath(toolId);
+}
+
+export function countInstalledToolsFast(): { readyCount: number; totalCount: number } {
+  ensurePortableDirs();
+  let readyCount = 0;
+  for (const spec of TOOL_SPECS) {
+    if (findToolBinaryPath(spec.id)) {
+      readyCount++;
+    }
+  }
+  return { readyCount, totalCount: TOOL_SPECS.length };
+}
+
+export interface QuickVersionResult {
+  ok: boolean;
+  version: string;
+  error?: string;
+}
+
+function formatBinaryLaunchError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'UNKNOWN' || code === 'ENOEXEC' || /spawn UNKNOWN/i.test(raw)) {
+    return `Incompatible binary for ${process.arch} (${raw}) — click Install / Update to replace`;
+  }
+  return raw;
+}
+
+function runQuickVersion(binaryPath: string, args: string[]): Promise<QuickVersionResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: QuickVersionResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(binaryPath, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      finish({ ok: false, version: '—', error: formatBinaryLaunchError(err) });
+      return;
+    }
+
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore kill error
+      }
+      finish({ ok: true, version: 'installed' });
+    }, 3000);
+
+    child.stdout?.on('data', (d) => {
+      out += d.toString();
+    });
+    child.stderr?.on('data', (d) => {
+      out += d.toString();
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      finish({ ok: false, version: '—', error: formatBinaryLaunchError(err) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const trimmedOut = out.trim();
+      if (/panicked at/i.test(trimmedOut) || (code !== null && code !== 0)) {
+        const firstErr = trimmedOut
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean);
+        finish({
+          ok: false,
+          version: '—',
+          error: firstErr
+            ? firstErr.slice(0, 140)
+            : `Exited with code ${code}`,
+        });
+        return;
+      }
+      const firstLine = trimmedOut
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      finish({ ok: true, version: firstLine ? firstLine.slice(0, 72) : 'installed' });
+    });
+  });
+}
+
+export async function checkToolRunnable(toolId: ToolId): Promise<QuickVersionResult> {
+  const spec = TOOL_SPECS.find((s) => s.id === toolId);
+  if (!spec) {
+    return { ok: false, version: '—', error: `Unknown tool: ${toolId}` };
+  }
+  const foundPath = findToolBinaryPath(toolId);
+  if (!foundPath) {
+    return { ok: false, version: '—', error: `${spec.name} binary not found in ./tools/` };
+  }
+  return runQuickVersion(foundPath, spec.versionArgs);
+}
+
+export async function inspectAllTools(): Promise<ToolInfo[]> {
+  ensurePortableDirs();
+  return Promise.all(
+    TOOL_SPECS.map(async (spec): Promise<ToolInfo> => {
+      const foundPath = findToolBinaryPath(spec.id);
+      const displayRelPath = foundPath
+        ? `./tools/${path.relative(TOOLS_DIR, foundPath).replace(/\\/g, '/')}`
+        : `./tools/${IS_WIN ? spec.exeWin : spec.exePosix}`;
+
+      if (!foundPath) {
+        return {
+          id: spec.id,
+          name: spec.name,
+          role: spec.role,
+          sourceLabel: spec.sourceLabel,
+          installed: false,
+          version: '—',
+          binaryPath: displayRelPath,
+          status: 'missing',
+        };
+      }
+
+      const check = await runQuickVersion(foundPath, spec.versionArgs);
+      if (!check.ok) {
+        return {
+          id: spec.id,
+          name: spec.name,
+          role: spec.role,
+          sourceLabel: spec.sourceLabel,
+          installed: false,
+          version: '—',
+          binaryPath: displayRelPath,
+          status: 'error',
+          error: check.error,
+        };
+      }
+
+      return {
+        id: spec.id,
+        name: spec.name,
+        role: spec.role,
+        sourceLabel: spec.sourceLabel,
+        installed: true,
+        version: check.version || 'installed',
+        binaryPath: displayRelPath,
+        status: 'ready',
+      };
+    })
+  );
+}
+
+function validateAllowedUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked non-HTTPS download URL: ${parsed.protocol}`);
+  }
+  if (!ALLOWED_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`Host not in trusted tool allowlist: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function safeFetchFollowingAllowlist(urlStr: string, headers: Record<string, string>, maxRedirects = 5): Promise<Response> {
+  let current = urlStr;
+  for (let i = 0; i <= maxRedirects; i++) {
+    validateAllowedUrl(current);
+    const resp = await fetch(current, {
+      headers,
+      redirect: 'manual',
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) throw new Error('Redirect without Location header');
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} while downloading ${current}`);
+    }
+    return resp;
+  }
+  throw new Error('Too many redirects while downloading tool');
+}
+
+function findExtractedBinary(dir: string, targetNames: string[]): string[] {
+  const found: string[] = [];
+  const lowerTargets = new Set(targetNames.map((n) => n.toLowerCase()));
+  const walk = (cur: string) => {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (lowerTargets.has(entry.name.toLowerCase())) {
+        found.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return found;
+}
+
+function spawnCommand(
+  cmd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { shell: false, windowsHide: true, env });
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    child.on('error', (err) => reject(err));
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${cmd} exited with code ${code}: ${stderr.slice(0, 300)}`));
+    });
+  });
+}
+
+async function extractArchiveSafe(archivePath: string, extractDir: string): Promise<void> {
+  const lower = archivePath.toLowerCase();
+
+  if (lower.endsWith('.zip')) {
+    if (IS_WIN) {
+      await spawnCommand(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:MN_SRC -DestinationPath $env:MN_DST -Force',
+        ],
+        { ...process.env, MN_SRC: archivePath, MN_DST: extractDir }
+      );
+      return;
+    }
+    try {
+      await spawnCommand('unzip', ['-o', archivePath, '-d', extractDir]);
+      return;
+    } catch {
+      const pyScript = [
+        'import os, sys, zipfile',
+        'src, dst = sys.argv[1], os.path.realpath(sys.argv[2])',
+        'with zipfile.ZipFile(src) as zf:',
+        '  for m in zf.infolist():',
+        '    target = os.path.realpath(os.path.join(dst, m.filename))',
+        '    if not (target == dst or target.startswith(dst + os.sep)):',
+        '      raise RuntimeError("Unsafe zip path")',
+        '    zf.extract(m, dst)',
+      ].join('\n');
+      await spawnCommand('python3', ['-c', pyScript, archivePath, extractDir]);
+      return;
+    }
+  }
+
+  if (lower.endsWith('.tar.xz') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
+    const tarCmd = IS_WIN ? 'tar.exe' : 'tar';
+    try {
+      await spawnCommand(tarCmd, ['-xf', archivePath, '-C', extractDir]);
+      return;
+    } catch (tarErr) {
+      if (IS_WIN) {
+        throw tarErr;
+      }
+      const pyScript = [
+        'import os, sys, tarfile',
+        'src, dst = sys.argv[1], os.path.realpath(sys.argv[2])',
+        'with tarfile.open(src, "r:*") as tf:',
+        '  for m in tf.getmembers():',
+        '    if not m.isfile(): continue',
+        '    target = os.path.realpath(os.path.join(dst, m.name))',
+        '    if not (target == dst or target.startswith(dst + os.sep)):',
+        '      raise RuntimeError("Unsafe tar path")',
+        '    tf.extract(m, dst)',
+      ].join('\n');
+      await spawnCommand('python3', ['-c', pyScript, archivePath, extractDir]);
+      return;
+    }
+  }
+}
+
+async function resolveDownloadAsset(
+  spec: ToolSpec,
+  onProgress: (stage: 'downloading' | 'extracting', percent: number, msg: string) => void
+): Promise<{ name: string; url: string; size?: number }> {
+  const userAgent = 'MutedNoiseMediaEncoder/1.0';
+
+  if (spec.customInstaller === 'mkvtoolnix') {
+    if (!IS_WIN) {
+      throw new Error(
+        `Automatic portable archive for ${spec.name} is only published for Windows on mkvtoolnix.download; on Linux please install mkvtoolnix via your package manager or place mkvmerge inside ./tools/.`
+      );
+    }
+    onProgress('downloading', 5, 'Checking latest MKVToolNix release on mkvtoolnix.download...');
+    const xmlResp = await safeFetchFollowingAllowlist('https://mkvtoolnix.download/releases.xml', {
+      'User-Agent': userAgent,
+    });
+    const xml = await xmlResp.text();
+    const versionMatch =
+      xml.match(/<latest-source[^>]*\bversion="([0-9.]+)"/i) ||
+      xml.match(/<release[^>]*\bversion="([0-9.]+)"/i);
+    if (!versionMatch) {
+      throw new Error('Could not parse latest MKVToolNix version from mkvtoolnix.download/releases.xml');
+    }
+    const ver = versionMatch[1];
+    const fileName = `mkvtoolnix-64-bit-${ver}.zip`;
+    const url = `https://mkvtoolnix.download/windows/releases/${ver}/${fileName}`;
+    return { name: fileName, url };
+  }
+
+  if (!spec.githubRepo) {
+    throw new Error(
+      `Automatic installer is not configured for ${spec.name}; please place ${IS_WIN ? spec.exeWin : spec.exePosix} from ${spec.sourceLabel} inside ./tools/`
+    );
+  }
+
+  onProgress('downloading', 5, `Querying latest GitHub Release for ${spec.githubRepo}...`);
+
+  const ghHeaders = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': userAgent,
+  };
+  const patterns = (IS_WIN ? spec.assetPatternsWin : spec.assetPatternsLinux) ?? [];
+
+  type GhRelease = {
+    tag_name?: string;
+    assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
+  };
+
+  const listResp = await safeFetchFollowingAllowlist(
+    `https://api.github.com/repos/${spec.githubRepo}/releases?per_page=15`,
+    ghHeaders
+  );
+  const releases = (await listResp.json()) as GhRelease[];
+
+  for (const rel of releases) {
+    const assets = rel.assets ?? [];
+    if (assets.length === 0) continue;
+    for (const pattern of patterns) {
+      const found = assets.find((a) => pattern.test(a.name));
+      if (found) {
+        return {
+          name: found.name,
+          url: found.browser_download_url,
+          size: found.size,
+        };
+      }
+    }
+  }
+
+  throw new Error(
+    `No matching ${IS_WIN ? 'Windows' : 'Linux'} release binary found in ${spec.githubRepo}.`
+  );
+}
+
+export type ToolProgressCallback = (
+  stage: 'downloading' | 'extracting',
+  percent: number,
+  msg: string,
+  logToFile?: boolean
+) => void;
+
+export async function installOrUpdateTool(
+  toolId: ToolId,
+  onProgress: ToolProgressCallback
+): Promise<ToolInfo> {
+  ensurePortableDirs();
+  const spec = TOOL_SPECS.find((s) => s.id === toolId);
+  if (!spec) throw new Error(`Unknown tool: ${toolId}`);
+
+  const asset = await resolveDownloadAsset(spec, (stage, percent, msg) =>
+    onProgress(stage, percent, msg, true)
+  );
+
+  const scratchId = `dl_${crypto.randomBytes(4).toString('hex')}`;
+  const scratchDir = path.resolve(TEMP_DIR, scratchId);
+  if (!isPathInsideDir(scratchDir, TEMP_DIR)) {
+    throw new Error('Invalid temporary extraction directory');
+  }
+  fs.mkdirSync(scratchDir, { recursive: true });
+
+  try {
+    const safeAssetName = path.basename(asset.name).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const archivePath = path.resolve(scratchDir, safeAssetName);
+    const extractDir = path.resolve(scratchDir, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    const sizeLabel =
+      asset.size && asset.size > 0
+        ? ` (${(asset.size / (1024 * 1024)).toFixed(1)} MB)`
+        : '';
+    onProgress('downloading', 15, `Downloading ${safeAssetName}${sizeLabel}...`, true);
+    const dlResp = await safeFetchFollowingAllowlist(asset.url, {
+      'User-Agent': 'MutedNoiseMediaEncoder/1.0',
+    });
+
+    const totalBytes = Number(dlResp.headers.get('content-length') || asset.size || 0);
+    const reader = dlResp.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    let lastDlPct = -1;
+    let nextLogMilestone = 25;
+
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.byteLength;
+          if (totalBytes > 0) {
+            const dlPct = Math.min(100, Math.round((received / totalBytes) * 100));
+            if (dlPct !== lastDlPct) {
+              lastDlPct = dlPct;
+              const barPct = Math.min(82, 15 + Math.round((dlPct / 100) * 67));
+              const shouldLog = dlPct >= nextLogMilestone;
+              if (shouldLog) {
+                while (nextLogMilestone <= dlPct) {
+                  nextLogMilestone += 25;
+                }
+              }
+              onProgress(
+                'downloading',
+                barPct,
+                `Downloading ${safeAssetName} (${dlPct}%)`,
+                shouldLog
+              );
+            }
+          }
+        }
+      }
+    }
+
+    fs.writeFileSync(archivePath, Buffer.concat(chunks));
+
+    onProgress('extracting', 88, `Extracting ${safeAssetName} into ./tools/...`, true);
+    const isDirectBinary =
+      safeAssetName.toLowerCase().endsWith('.exe') ||
+      (!safeAssetName.toLowerCase().endsWith('.zip') &&
+        !safeAssetName.toLowerCase().endsWith('.tar.xz') &&
+        !safeAssetName.toLowerCase().endsWith('.tar.gz') &&
+        !safeAssetName.toLowerCase().endsWith('.tgz'));
+
+    if (isDirectBinary) {
+      const destPath = getDefaultToolInstallPath(toolId);
+      fs.copyFileSync(archivePath, destPath);
+      if (!IS_WIN) {
+        fs.chmodSync(destPath, 0o755);
+      }
+    } else {
+      await extractArchiveSafe(archivePath, extractDir);
+      // For FFmpeg bundles, install both ffmpeg and ffprobe if present
+      const targetBinaries =
+        toolId === 'ffmpeg' || toolId === 'ffprobe'
+          ? IS_WIN
+            ? ['ffmpeg.exe', 'ffprobe.exe']
+            : ['ffmpeg', 'ffprobe']
+          : [IS_WIN ? spec.exeWin : spec.exePosix];
+
+      const foundFiles = findExtractedBinary(extractDir, targetBinaries);
+      if (foundFiles.length === 0) {
+        throw new Error(`Could not locate ${targetBinaries.join(', ')} inside downloaded archive.`);
+      }
+
+      for (const srcFile of foundFiles) {
+        if (!isPathInsideDir(srcFile, extractDir)) {
+          throw new Error('Blocked unsafe extracted path outside staging folder');
+        }
+        const dest = path.resolve(TOOLS_DIR, path.basename(srcFile));
+        if (!isPathInsideDir(dest, TOOLS_DIR)) {
+          throw new Error('Blocked copy outside ./tools/');
+        }
+        fs.copyFileSync(srcFile, dest);
+        if (!IS_WIN) {
+          fs.chmodSync(dest, 0o755);
+        }
+      }
+    }
+
+    // Verify that the newly installed binary can actually launch on this CPU architecture
+    const installedPath = findToolBinaryPath(toolId);
+    if (!installedPath) {
+      throw new Error('Tool binary not found in ./tools/ after extraction.');
+    }
+    const verify = await runQuickVersion(installedPath, spec.versionArgs);
+    if (!verify.ok) {
+      throw new Error(verify.error || `Failed to launch ${spec.name} after installation.`);
+    }
+
+    onProgress('extracting', 100, `${spec.name} updated successfully (${verify.version}).`, true);
+    const all = await inspectAllTools();
+    const updated = all.find((t) => t.id === toolId);
+    if (!updated) throw new Error('Tool not found after installation');
+    return updated;
+  } finally {
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+}

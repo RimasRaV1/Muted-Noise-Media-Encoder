@@ -1,0 +1,3732 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  buildTritiumParamsArgs,
+  buildVideoFilterChain,
+  isSdrToHdrActive,
+} from '../src/utils/encoderMath.ts';
+import { generateSdrToHdrCubeLut } from '../src/utils/sdrToHdr.ts';
+import type {
+  ActiveTaskKind,
+  ActiveTaskProgress,
+  AudioTrackConfig,
+  CropValues,
+  DeinterlaceMode,
+  EncoderConfig,
+  HdrFormat,
+  LogEntry,
+  LogLevel,
+  MediaProbeInfo,
+  PostQueueAction,
+  QueueJob,
+  TritiumTemplate,
+} from '../src/types/encoder.ts';
+import {
+  ensurePortableDirs,
+  getToolBinaryPath,
+  IS_WIN,
+  isPathInsideDir,
+  LOG_FILE,
+  SESSION_FILE,
+  TEMP_DIR,
+} from './toolManager.ts';
+
+const execFileAsync = promisify(execFile);
+
+type EventBroadcast = (event: string, payload: unknown) => void;
+
+interface SegmentPlanItem {
+  index: number;
+  startFrame: number;
+  endFrame: number;
+  frameCount: number;
+  startPts: number;
+  midpointPts: number;
+  seekOffsetSec: number;
+}
+
+interface JobCheckpoint {
+  jobId: string;
+  configSignature: string;
+  extractedRpuPath: string | null;
+  rpuFrameCount: number | null;
+  extractedHdr10pPath: string | null;
+  encodedAudioPaths?: Record<number, string>;
+  totalSourceFrames: number | null;
+  segments: SegmentPlanItem[] | null;
+  completedChunks: number[];
+  encodedVideoPath: string | null;
+  lastError?: string | null;
+  updatedAt: string;
+}
+
+interface PersistedSession {
+  version: 1;
+  updatedAt: string;
+  preventSleep: boolean;
+  postQueueAction: PostQueueAction;
+  queue: QueueJob[];
+}
+
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[a-zA-Z]`, 'g');
+
+function stripAnsi(str: string): string {
+  return str.replace(ANSI_ESCAPE_RE, '');
+}
+
+function formatEta(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds));
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = sec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function writeJsonAtomic(filePath: string, payload: unknown): void {
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function buildTempOutputPath(finalOutputPath: string): string {
+  const parsed = path.parse(finalOutputPath);
+  const ext = parsed.ext || '.mkv';
+  return path.join(parsed.dir, `${parsed.name}.tmp${ext}`);
+}
+
+function getJobTempDir(jobId: string): string {
+  return path.resolve(TEMP_DIR, `job_${jobId.replace(/[^a-zA-Z0-9]/g, '')}`);
+}
+
+function computeJobSignature(cfg: EncoderConfig): string {
+  const sigObj = {
+    inputPath: cfg.inputPath,
+    container: cfg.container,
+    video: cfg.video,
+    hdr: cfg.hdr,
+    filters: {
+      deinterlace: cfg.filters.deinterlace,
+      flip: cfg.filters.flip,
+      rotate: cfg.filters.rotate,
+      crop: cfg.filters.crop,
+      resizePreset: cfg.filters.resizePreset,
+      customWidth: cfg.filters.customWidth,
+      customHeight: cfg.filters.customHeight,
+      maintainAspect: cfg.filters.maintainAspect,
+    },
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(sigObj)).digest('hex').slice(0, 24);
+}
+
+async function safeRemovePath(targetPath: string, retries = 3): Promise<void> {
+  for (let i = 0; i < retries; i++) {
+    try {
+      if (fs.existsSync(targetPath)) {
+        fs.rmSync(targetPath, { recursive: true, force: true });
+      }
+      return;
+    } catch {
+      if (i < retries - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+      }
+    }
+  }
+}
+
+async function killProcessTree(proc: ChildProcess | undefined | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const waitForClose = new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    proc.once('close', finish);
+    proc.once('exit', finish);
+    setTimeout(finish, 2500);
+  });
+
+  if (IS_WIN && proc.pid) {
+    const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    await execFileAsync(taskkill, ['/PID', String(proc.pid), '/T', '/F'], {
+      timeout: 4000,
+      windowsHide: true,
+    }).catch(() => {});
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (proc.exitCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, 800);
+  }
+  await waitForClose;
+}
+
+function getChunkFileName(index: number): string {
+  return `chunk_${String(index).padStart(4, '0')}.ivf`;
+}
+
+function inspectSegmentProgressOnDisk(
+  jobTempDir: string,
+  cp: JobCheckpoint | null
+): { doneChunks: number; totalChunks: number; progressPct: number } | null {
+  try {
+    const chunksDir = path.join(jobTempDir, 'chunks');
+    if (!fs.existsSync(chunksDir)) return null;
+
+    const totalChunks = Array.isArray(cp?.segments) ? cp.segments.length : 0;
+    const files = fs.readdirSync(chunksDir);
+    let doneChunks = 0;
+    for (const f of files) {
+      if (!/^chunk_\d{4}\.ivf$/i.test(f)) continue;
+      try {
+        const stat = fs.statSync(path.join(chunksDir, f));
+        if (stat.size > 512) doneChunks++;
+      } catch {
+        // ignore stat errors
+      }
+    }
+    if (doneChunks <= 0) return null;
+
+    const progressPct =
+      totalChunks > 0
+        ? Math.min(94, Math.round((doneChunks / totalChunks) * 94 * 10) / 10)
+        : 0;
+    return { doneChunks, totalChunks, progressPct };
+  } catch {
+    return null;
+  }
+}
+
+function migrateLegacyJobConfig(job: QueueJob): QueueJob {
+  const nextJob: QueueJob = { ...job };
+  const rawVideo = nextJob.config?.video as unknown as Record<string, unknown> | undefined;
+  if (!rawVideo) return nextJob;
+
+  const videoCopy = { ...rawVideo };
+  if (!videoCopy.segmentation) {
+    const legacyAv1an = videoCopy.av1an as
+      | { enabled?: boolean; workers?: number; resume?: boolean }
+      | undefined;
+    videoCopy.segmentation = {
+      enabled: legacyAv1an ? Boolean(legacyAv1an.enabled) : true,
+      workers: Math.min(8, Math.max(1, Number(legacyAv1an?.workers) || 2)),
+      chunkDurationSec: 60,
+      autoResume: legacyAv1an ? Boolean(legacyAv1an.resume ?? true) : true,
+    };
+  }
+  if ('av1an' in videoCopy) {
+    delete videoCopy.av1an;
+  }
+
+  const rawTritium = videoCopy.tritium as Record<string, unknown> | undefined;
+  if (rawTritium) {
+    const tplRaw = String(rawTritium.template || 'good_quality');
+    const migratedTpl: TritiumTemplate =
+      tplRaw === 'live_action'
+        ? 'good_quality'
+        : tplRaw === 'fast'
+          ? 'small_file'
+          : (tplRaw as TritiumTemplate);
+    videoCopy.tritium = {
+      ...rawTritium,
+      template: migratedTpl,
+      lookahead: typeof rawTritium.lookahead === 'number' ? rawTritium.lookahead : -1,
+      fastDecode: typeof rawTritium.fastDecode === 'number' ? rawTritium.fastDecode : 0,
+      keyint: typeof rawTritium.keyint === 'number' ? rawTritium.keyint : -1,
+    };
+  }
+
+  nextJob.config = {
+    ...nextJob.config,
+    video: videoCopy as unknown as EncoderConfig['video'],
+  };
+  return nextJob;
+}
+
+function buildKeyframeSegments(
+  packetPts: number[],
+  keyframeIndices: number[],
+  fps: number,
+  targetChunkSec: number
+): SegmentPlanItem[] {
+  const totalFrames = packetPts.length;
+  if (totalFrames <= 0) return [];
+
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
+  const clampedTargetSec = Math.max(10, Math.min(600, targetChunkSec || 60));
+  const targetFrames = Math.max(Math.round(safeFps * 10), Math.round(safeFps * clampedTargetSec));
+  const minTailFrames = Math.max(Math.round(safeFps * 5), Math.round(targetFrames * 0.35));
+
+  const sortedKeyframes = Array.from(
+    new Set([0, ...keyframeIndices.filter((k) => k > 0 && k < totalFrames)])
+  ).sort((a, b) => a - b);
+
+  const boundaries: number[] = [0];
+  let currentStart = 0;
+
+  for (let i = 1; i < sortedKeyframes.length; i++) {
+    const kf = sortedKeyframes[i];
+    if (kf - currentStart >= targetFrames && totalFrames - kf >= minTailFrames) {
+      boundaries.push(kf);
+      currentStart = kf;
+    }
+  }
+
+  const firstPts = packetPts[0];
+  const segments: SegmentPlanItem[] = [];
+
+  for (let i = 0; i < boundaries.length; i++) {
+    const startFrame = boundaries[i];
+    const endFrame = i + 1 < boundaries.length ? boundaries[i + 1] - 1 : totalFrames - 1;
+    const frameCount = endFrame - startFrame + 1;
+    const startPts = packetPts[startFrame];
+
+    let midpointPts = 0;
+    let seekOffsetSec = 0;
+
+    if (startFrame > 0) {
+      const prevPts = packetPts[startFrame - 1];
+      midpointPts = (prevPts + startPts) / 2;
+
+      // Pick a keyframe strictly before startFrame (at least ~1.5s earlier if available)
+      // so fast input seek (-ss) always lands cleanly before startFrame even on open-GOP HEVC.
+      let seekKfIdx = 0;
+      for (let k = sortedKeyframes.length - 1; k >= 0; k--) {
+        const candidate = sortedKeyframes[k];
+        if (candidate < startFrame) {
+          seekKfIdx = candidate;
+          if (startPts - packetPts[candidate] >= 1.5) {
+            break;
+          }
+        }
+      }
+      const seekKfPts = packetPts[seekKfIdx];
+      seekOffsetSec = Math.max(0, seekKfPts - firstPts - 0.25);
+    }
+
+    segments.push({
+      index: i,
+      startFrame,
+      endFrame,
+      frameCount,
+      startPts,
+      midpointPts,
+      seekOffsetSec,
+    });
+  }
+
+  return segments;
+}
+
+export class EncoderEngine {
+  public queue: QueueJob[] = [];
+  public logs: LogEntry[] = [];
+  public isRunning = false;
+  public isPaused = false;
+  public preventSleep = true;
+  public postQueueAction: PostQueueAction = 'none';
+
+  private activeChildren = new Set<ChildProcess>();
+  private activeJobId: string | null = null;
+  private keepAwakeProc: ChildProcess | null = null;
+  private broadcast: EventBroadcast;
+  private lastSessionSaveMs = 0;
+
+  constructor(broadcast: EventBroadcast) {
+    this.broadcast = broadcast;
+    ensurePortableDirs();
+    try {
+      if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 1024 * 1024) {
+        fs.writeFileSync(LOG_FILE, '', 'utf8');
+      }
+    } catch {
+      // Ignore disk rotation issues
+    }
+    this.appendLog('info', 'System', 'Muted Noise Media Encoder local bridge initialized.');
+    this.loadAndReconcileSessionFromDisk();
+  }
+
+  private saveSessionToDisk(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastSessionSaveMs < 3000) return;
+    this.lastSessionSaveMs = now;
+    try {
+      const payload: PersistedSession = {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        preventSleep: this.preventSleep,
+        postQueueAction: this.postQueueAction,
+        queue: this.queue,
+      };
+      writeJsonAtomic(SESSION_FILE, payload);
+    } catch {
+      // Ignore disk write issues if workspace is read-only
+    }
+  }
+
+  private loadAndReconcileSessionFromDisk(): void {
+    try {
+      if (!fs.existsSync(SESSION_FILE)) return;
+      const raw = fs.readFileSync(SESSION_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedSession>;
+      if (!Array.isArray(parsed.queue)) return;
+
+      if (typeof parsed.preventSleep === 'boolean') this.preventSleep = parsed.preventSleep;
+      if (
+        parsed.postQueueAction === 'none' ||
+        parsed.postQueueAction === 'sleep' ||
+        parsed.postQueueAction === 'shutdown'
+      ) {
+        this.postQueueAction = parsed.postQueueAction;
+      }
+
+      let recoveredCount = 0;
+      let autoCompletedCount = 0;
+
+      this.queue = parsed.queue.map((rawJob) => {
+        const nextJob = migrateLegacyJobConfig(rawJob);
+        const tmpOut = buildTempOutputPath(nextJob.outputPath);
+        try {
+          if (fs.existsSync(tmpOut)) fs.rmSync(tmpOut, { force: true });
+        } catch {
+          // ignore
+        }
+
+        if (nextJob.status === 'running' || nextJob.status === 'paused') {
+          const jobTempDir = getJobTempDir(nextJob.id);
+          const tempExists = fs.existsSync(jobTempDir);
+          const finalExists =
+            fs.existsSync(nextJob.outputPath) && fs.statSync(nextJob.outputPath).size > 4096;
+
+          if (finalExists && !tempExists) {
+            nextJob.status = 'completed';
+            nextJob.progress = 100;
+            nextJob.fps = 0;
+            nextJob.speed = '0.0x';
+            nextJob.eta = '00:00';
+            nextJob.currentStage = 'Completed (recovered)';
+            autoCompletedCount++;
+            return nextJob;
+          }
+
+          nextJob.status = 'paused';
+          nextJob.fps = 0;
+          nextJob.speed = '0.0x';
+          nextJob.eta = '--:--';
+          nextJob.currentStage = 'Paused (Resume ready)';
+
+          if (tempExists) {
+            const cpPath = path.join(jobTempDir, 'checkpoint.json');
+            let cp: JobCheckpoint | null = null;
+            if (fs.existsSync(cpPath)) {
+              try {
+                cp = JSON.parse(fs.readFileSync(cpPath, 'utf8')) as JobCheckpoint;
+              } catch {
+                cp = null;
+              }
+            }
+
+            if (
+              cp?.encodedVideoPath &&
+              fs.existsSync(cp.encodedVideoPath) &&
+              fs.statSync(cp.encodedVideoPath).size > 4096
+            ) {
+              nextJob.progress = Math.max(nextJob.progress, 95);
+              nextJob.currentStage = 'Recovered · Video ready to mux';
+            } else {
+              const segProgress = inspectSegmentProgressOnDisk(jobTempDir, cp);
+              if (segProgress) {
+                nextJob.chunksDone = segProgress.doneChunks;
+                if (segProgress.totalChunks > 0) {
+                  nextJob.chunksTotal = segProgress.totalChunks;
+                }
+                nextJob.progress = Math.max(nextJob.progress, segProgress.progressPct);
+                nextJob.currentStage =
+                  segProgress.totalChunks > 0
+                    ? `Recovered · ${segProgress.doneChunks}/${segProgress.totalChunks} segments`
+                    : `Recovered · ${segProgress.doneChunks} segments`;
+              } else if (
+                (cp?.extractedRpuPath && fs.existsSync(cp.extractedRpuPath)) ||
+                (cp?.extractedHdr10pPath && fs.existsSync(cp.extractedHdr10pPath))
+              ) {
+                nextJob.currentStage = 'Recovered · HDR metadata ready';
+              }
+            }
+          }
+          recoveredCount++;
+        }
+        return nextJob;
+      });
+
+      if (this.queue.some((j) => j.enabled && j.status === 'paused')) {
+        this.isPaused = true;
+      }
+
+      if (this.queue.length > 0) {
+        this.saveSessionToDisk(true);
+        const parts: string[] = [`Restored ${this.queue.length} queued job(s) from session.json`];
+        if (recoveredCount > 0) parts.push(`${recoveredCount} ready to resume`);
+        if (autoCompletedCount > 0) parts.push(`${autoCompletedCount} auto-completed`);
+        this.appendLog('info', 'Recovery', `${parts.join(' · ')}.`);
+      }
+    } catch (err) {
+      this.appendLog(
+        'warn',
+        'Recovery',
+        `Could not restore previous session.json: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+    try {
+      fs.writeFileSync(LOG_FILE, '', 'utf8');
+    } catch {
+      // Ignore disk write issues when read-only
+    }
+  }
+
+  public appendLog(level: LogLevel, source: string, message: string): void {
+    const entry: LogEntry = {
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toLocaleTimeString('lt-LT', { hour12: false }),
+      level,
+      source,
+      message,
+    };
+    this.logs.push(entry);
+    if (this.logs.length > 600) {
+      this.logs = this.logs.slice(-600);
+    }
+    try {
+      fs.appendFileSync(
+        LOG_FILE,
+        `[${entry.timestamp}] [${level.toUpperCase()}] [${source}] ${message}\n`,
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues when read-only
+    }
+    this.broadcast('log', entry);
+  }
+
+  public resolveNonOverwritingOutputPath(inputPath: string, container: string): string {
+    const dir = path.dirname(inputPath);
+    const parsed = path.parse(inputPath);
+    const cleanStem = parsed.name.replace(/_MNC\d{3}$/, '');
+    for (let i = 1; i <= 999; i++) {
+      const seq = String(i).padStart(3, '0');
+      const candidate = path.join(dir, `${cleanStem}_MNC${seq}.${container}`);
+      if (!fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return path.join(dir, `${cleanStem}_MNC999.${container}`);
+  }
+
+  private assertReadableMediaFile(filePath: string): void {
+    if (!filePath || filePath.includes('\0')) {
+      throw new Error('Invalid file path');
+    }
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      throw new Error(`Input file not found: ${filePath}`);
+    }
+  }
+
+  private normalizeIsoLang(raw?: string): string {
+    const code = (raw || '').trim().toLowerCase();
+    if (!code) return 'und';
+    const map: Record<string, string> = {
+      en: 'eng',
+      lt: 'lit',
+      ru: 'rus',
+      pl: 'pol',
+      de: 'deu',
+      ger: 'deu',
+      fr: 'fra',
+      fre: 'fra',
+      es: 'spa',
+      it: 'ita',
+      ja: 'jpn',
+      ko: 'kor',
+      zh: 'zho',
+      chi: 'zho',
+      uk: 'ukr',
+      lv: 'lav',
+      et: 'est',
+      no: 'nor',
+      nb: 'nob',
+      sv: 'swe',
+      pt: 'por',
+      ar: 'ara',
+      ca: 'cat',
+      cs: 'ces',
+      cze: 'ces',
+      da: 'dan',
+      el: 'ell',
+      gre: 'ell',
+      eu: 'eus',
+      baq: 'eus',
+      fi: 'fin',
+      gl: 'glg',
+      hi: 'hin',
+      hu: 'hun',
+      id: 'ind',
+      kn: 'kan',
+      ml: 'mal',
+      ms: 'msa',
+      may: 'msa',
+      nl: 'nld',
+      dut: 'nld',
+      ro: 'ron',
+      rum: 'ron',
+      ta: 'tam',
+      te: 'tel',
+      th: 'tha',
+      tr: 'tur',
+    };
+    return map[code] || code;
+  }
+
+  private parseRationalNumber(raw: unknown): number | null {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.includes('/')) {
+      const [n, d] = trimmed.split('/').map(Number);
+      if (Number.isFinite(n) && Number.isFinite(d) && d !== 0) return n / d;
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  private formatMasteringDisplay(mdm: Record<string, unknown>): string {
+    const minLum = this.parseRationalNumber(mdm.min_luminance);
+    const maxLum = this.parseRationalNumber(mdm.max_luminance);
+    const parts: string[] = [];
+    if (minLum !== null && maxLum !== null) {
+      parts.push(`L(min ${minLum} .. max ${Math.round(maxLum)} cd/m²)`);
+    }
+    if (mdm.red_x && mdm.red_y && mdm.green_x && mdm.green_y && mdm.blue_x && mdm.blue_y) {
+      parts.push(`R(${mdm.red_x},${mdm.red_y}) G(${mdm.green_x},${mdm.green_y}) B(${mdm.blue_x},${mdm.blue_y})`);
+    }
+    return parts.join(' · ') || `${mdm.red_x ?? ''}/${mdm.max_luminance ?? ''}`;
+  }
+
+  private runFfprobeJson(ffprobeBin: string, args: string[]): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const child = spawn(ffprobeBin, args, { shell: false, windowsHide: true });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d.toString('utf8')));
+      child.stderr.on('data', (d) => (err += d.toString('utf8')));
+      child.on('error', (e) => reject(e));
+      child.on('close', (code) => {
+        if (code === 0) resolve(out);
+        else reject(new Error(`ffprobe exited (${code}): ${err}`));
+      });
+    });
+  }
+
+  public async probeFile(filePath: string): Promise<MediaProbeInfo> {
+    this.assertReadableMediaFile(filePath);
+    const ffprobeBin = getToolBinaryPath('ffprobe');
+    if (!fs.existsSync(ffprobeBin)) {
+      throw new Error('ffprobe binary is missing in ./tools/. Please install it via Tools tab.');
+    }
+
+    const args = [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      '-show_chapters',
+      filePath,
+    ];
+    this.appendLog('cmd', 'ffprobe', `${ffprobeBin} ${args.join(' ')}`);
+
+    const rawJson = await this.runFfprobeJson(ffprobeBin, args);
+
+    const parsed = JSON.parse(rawJson) as {
+      format?: { duration?: string; size?: string };
+      streams?: Array<Record<string, unknown>>;
+      chapters?: Array<{ id?: number; start_time?: string; end_time?: string; tags?: { title?: string } }>;
+    };
+
+    const streams = parsed.streams ?? [];
+    // Skip cover art / embedded thumbnail images (attached_pic: 1) when choosing the main video stream
+    const vStream = streams.find(
+      (s) =>
+        s.codec_type === 'video' &&
+        (s.disposition as Record<string, number> | undefined)?.attached_pic !== 1
+    );
+
+    const audioTracks = streams
+      .filter((s) => s.codec_type === 'audio')
+      .map((s) => {
+        const tags = (s.tags || {}) as Record<string, string>;
+        const disp = (s.disposition || {}) as Record<string, number>;
+        const channels = Number(s.channels || 2);
+        const rawLayout = String(s.channel_layout || '');
+        const fallbackLayout =
+          channels >= 8
+            ? '7.1'
+            : channels >= 6
+              ? '5.1'
+              : channels === 2
+                ? '2.0'
+                : channels === 1
+                  ? '1.0'
+                  : `${channels}ch`;
+        const baseCodec = String(s.codec_name || 'unknown');
+        const audioProfile = String(s.profile || '');
+        const isAtmos = /atmos|joc/i.test(audioProfile);
+        return {
+          streamIndex: Number(s.index),
+          codec: isAtmos ? `${baseCodec} (Atmos)` : baseCodec,
+          channels,
+          channelLayout: rawLayout || fallbackLayout,
+          sampleRate: Number(s.sample_rate || 48000),
+          bitrateKbps: s.bit_rate ? Math.round(Number(s.bit_rate) / 1000) : undefined,
+          language: this.normalizeIsoLang(tags.language),
+          title: tags.title || '',
+          isDefault: disp.default === 1,
+        };
+      });
+
+    const subtitleTracks = streams
+      .filter((s) => {
+        if (s.codec_type !== 'subtitle') return false;
+        const codec = String(s.codec_name || '').toLowerCase();
+        const tags = (s.tags || {}) as Record<string, string>;
+        const handler = String(tags.handler_name || '').toLowerCase();
+        if (codec === 'bin_data' || codec === 'tmcd') return false;
+        if (codec === 'text' && handler.includes('chapter')) return false;
+        return true;
+      })
+      .map((s) => {
+        const tags = (s.tags || {}) as Record<string, string>;
+        const disp = (s.disposition || {}) as Record<string, number>;
+        return {
+          streamIndex: Number(s.index),
+          codec: String(s.codec_name || 'subrip'),
+          language: this.normalizeIsoLang(tags.language),
+          title: tags.title || '',
+          isDefault: disp.default === 1,
+          isForced: disp.forced === 1,
+        };
+      });
+
+    const chapters = (parsed.chapters ?? []).map((ch, idx) => ({
+      id: ch.id ?? idx + 1,
+      startTime: Number(ch.start_time || 0),
+      endTime: Number(ch.end_time || 0),
+      title: ch.tags?.title || `Chapter ${idx + 1}`,
+    }));
+
+    if (!vStream) {
+      if (audioTracks.length === 0) {
+        throw new Error('No video or audio stream found in file.');
+      }
+      return {
+        filePath,
+        fileName: path.basename(filePath),
+        fileSizeBytes: Number(parsed.format?.size || fs.statSync(filePath).size),
+        durationSec: Number(parsed.format?.duration || 0),
+        hasVideo: false,
+        width: 0,
+        height: 0,
+        fps: 0,
+        fpsDisplay: '—',
+        videoCodec: 'none',
+        pixelFormat: '—',
+        isInterlaced: false,
+        fieldOrder: 'progressive',
+        hdr: {
+          format: 'SDR',
+          bitDepth: 8,
+          colorSpace: 'bt709',
+          colorTransfer: 'bt709',
+          colorPrimaries: 'bt709',
+          hasHdr10Plus: false,
+          hasDolbyVision: false,
+        },
+        audioTracks,
+        subtitleTracks,
+        chapters,
+      };
+    }
+
+    // Fast single-frame probe to read SEI-level HDR10+ (SMPTE 2094-40), Dolby Vision RPU, Mastering Display & MaxCLL
+    let frameSideData: Array<Record<string, unknown>> = [];
+    let firstFrame: Record<string, unknown> | null = null;
+    try {
+      const frameArgs = [
+        '-v',
+        'quiet',
+        '-select_streams',
+        'v:0',
+        '-read_intervals',
+        '%+#1',
+        '-show_frames',
+        '-show_entries',
+        'frame=side_data_list,color_space,color_transfer,color_primaries,pix_fmt,interlaced_frame',
+        '-print_format',
+        'json',
+        filePath,
+      ];
+      const frameJson = await this.runFfprobeJson(ffprobeBin, frameArgs);
+      const frameParsed = JSON.parse(frameJson) as { frames?: Array<Record<string, unknown>> };
+      if (frameParsed.frames && frameParsed.frames.length > 0) {
+        firstFrame = frameParsed.frames[0];
+        if (Array.isArray(firstFrame.side_data_list)) {
+          frameSideData = firstFrame.side_data_list as Array<Record<string, unknown>>;
+        }
+      }
+    } catch {
+      // Frame-level probe is optional enhancement; fall back cleanly to stream metadata
+    }
+
+    const fpsRaw = String(vStream.avg_frame_rate || vStream.r_frame_rate || '24/1');
+    const [num, den] = fpsRaw.split('/').map(Number);
+    const fps = den && den > 0 ? num / den : 24;
+
+    const pixFmt = String(vStream.pix_fmt || firstFrame?.pix_fmt || 'yuv420p');
+    const bitsPerRaw = Number(vStream.bits_per_raw_sample || 0);
+    const profileStr = String(vStream.profile || '');
+    const bitDepth: 8 | 10 | 12 =
+      bitsPerRaw >= 12 || pixFmt.includes('12')
+        ? 12
+        : bitsPerRaw >= 10 || pixFmt.includes('10') || /main\s*10/i.test(profileStr)
+          ? 10
+          : 8;
+
+    const colorSpace = String(
+      (vStream.color_space && vStream.color_space !== 'unknown' ? vStream.color_space : null) ||
+        (firstFrame?.color_space && firstFrame.color_space !== 'unknown' ? firstFrame.color_space : null) ||
+        'bt709'
+    );
+    const colorTransfer = String(
+      (vStream.color_transfer && vStream.color_transfer !== 'unknown' ? vStream.color_transfer : null) ||
+        (firstFrame?.color_transfer && firstFrame.color_transfer !== 'unknown'
+          ? firstFrame.color_transfer
+          : null) ||
+        'bt709'
+    );
+    const colorPrimaries = String(
+      (vStream.color_primaries && vStream.color_primaries !== 'unknown' ? vStream.color_primaries : null) ||
+        (firstFrame?.color_primaries && firstFrame.color_primaries !== 'unknown'
+          ? firstFrame.color_primaries
+          : null) ||
+        'bt709'
+    );
+
+    const streamSideData = Array.isArray(vStream.side_data_list)
+      ? (vStream.side_data_list as Array<Record<string, unknown>>)
+      : [];
+    const sideDataList = [...streamSideData, ...frameSideData];
+
+    const codecTag = String(vStream.codec_tag_string || '');
+    const doviData = sideDataList.find((sd) => {
+      const t = String(sd.side_data_type || '').toLowerCase();
+      return t.includes('dovi') || t.includes('dolby vision');
+    });
+    const hasDovi =
+      Boolean(doviData) || /^(dvhe|dvh1|dvav|dva1|dav1)$/i.test(codecTag);
+
+    const hasHdr10Plus = sideDataList.some((sd) => {
+      const t = String(sd.side_data_type || '').toLowerCase();
+      return t.includes('hdr dynamic metadata') || t.includes('2094') || t.includes('hdr10+');
+    });
+    const mdm = sideDataList.find((sd) =>
+      String(sd.side_data_type || '').toLowerCase().includes('mastering display')
+    );
+    const cll = sideDataList.find((sd) =>
+      String(sd.side_data_type || '').toLowerCase().includes('content light level')
+    );
+
+    const dvProfile = doviData?.dv_profile !== undefined ? String(doviData.dv_profile) : undefined;
+    const dvCompat =
+      doviData?.dv_bl_signal_compatibility_id !== undefined
+        ? Number(doviData.dv_bl_signal_compatibility_id)
+        : undefined;
+    const dolbyVisionProfile = dvProfile
+      ? dvCompat !== undefined && dvCompat > 0
+        ? `${dvProfile}.${dvCompat}`
+        : dvProfile
+      : undefined;
+
+    let hdrFormat: HdrFormat = 'SDR';
+    if (hasDovi && hasHdr10Plus) hdrFormat = 'Dolby Vision + HDR10+';
+    else if (hasDovi && (colorTransfer === 'smpte2084' || dvCompat === 1))
+      hdrFormat = 'Dolby Vision + HDR10';
+    else if (hasDovi) hdrFormat = 'Dolby Vision';
+    else if (hasHdr10Plus) hdrFormat = 'HDR10+';
+    else if (colorTransfer === 'smpte2084') hdrFormat = 'HDR10';
+    else if (colorTransfer === 'arib-std-b67') hdrFormat = 'HLG';
+
+    const fieldOrder = String(vStream.field_order || 'progressive');
+    const isInterlaced =
+      (fieldOrder !== 'progressive' && fieldOrder !== 'unknown' && fieldOrder !== '') ||
+      firstFrame?.interlaced_frame === 1;
+
+    return {
+      filePath,
+      fileName: path.basename(filePath),
+      fileSizeBytes: Number(parsed.format?.size || fs.statSync(filePath).size),
+      durationSec: Number(parsed.format?.duration || 0),
+      hasVideo: true,
+      width: Number(vStream.width || 0),
+      height: Number(vStream.height || 0),
+      fps,
+      fpsDisplay: fps.toFixed(3),
+      videoCodec: profileStr
+        ? `${String(vStream.codec_name || 'unknown')} (${profileStr})`
+        : String(vStream.codec_name || 'unknown'),
+      videoBitrateKbps: vStream.bit_rate ? Math.round(Number(vStream.bit_rate) / 1000) : undefined,
+      pixelFormat: pixFmt,
+      isInterlaced,
+      fieldOrder,
+      hdr: {
+        format: hdrFormat,
+        bitDepth,
+        colorSpace,
+        colorTransfer,
+        colorPrimaries,
+        dolbyVisionProfile,
+        hasHdr10Plus,
+        hasDolbyVision: hasDovi,
+        masteringDisplay: mdm ? this.formatMasteringDisplay(mdm) : undefined,
+        maxCll: cll?.max_content ? Number(cll.max_content) : undefined,
+        maxFall: cll?.max_average ? Number(cll.max_average) : undefined,
+      },
+      audioTracks,
+      subtitleTracks,
+      chapters,
+    };
+  }
+
+  public async extractPreviewFrame(
+    filePath: string,
+    timeSec: number,
+    deinterlace: DeinterlaceMode
+  ): Promise<Buffer> {
+    this.assertReadableMediaFile(filePath);
+    const ffmpegBin = getToolBinaryPath('ffmpeg');
+    if (!fs.existsSync(ffmpegBin)) {
+      throw new Error('ffmpeg binary missing in ./tools/');
+    }
+
+    const args = ['-ss', String(Math.max(0, timeSec)), '-i', filePath, '-map', '0:v:0', '-an', '-sn', '-dn'];
+    const vfParts: string[] = [];
+    if (deinterlace === 'yadif_normal') vfParts.push('yadif=mode=0');
+    else if (deinterlace === 'yadif_bob') vfParts.push('yadif=mode=1');
+    else if (deinterlace === 'bwdif') vfParts.push('bwdif=mode=0');
+    else if (deinterlace === 'w3fdif') vfParts.push('w3fdif=filter=complex:deint=all');
+
+    vfParts.push('scale=1280:720:force_original_aspect_ratio=decrease');
+    args.push('-vf', vfParts.join(','), '-frames:v', '1', '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1');
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(ffmpegBin, args, { shell: false, windowsHide: true });
+      const chunks: Buffer[] = [];
+      let err = '';
+      child.stdout.on('data', (d) => chunks.push(d));
+      child.stderr.on('data', (d) => (err += d.toString()));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0 && chunks.length > 0) resolve(Buffer.concat(chunks));
+        else reject(new Error(`Frame extraction failed (${code}): ${err.slice(-300)}`));
+      });
+    });
+  }
+
+  public async detectAutocrop(
+    filePath: string,
+    durationSec: number,
+    sourceWidth: number,
+    sourceHeight: number
+  ): Promise<CropValues> {
+    this.assertReadableMediaFile(filePath);
+    const ffmpegBin = getToolBinaryPath('ffmpeg');
+    if (!fs.existsSync(ffmpegBin)) {
+      throw new Error('ffmpeg binary missing in ./tools/');
+    }
+
+    const dur = Math.max(5, durationSec || 60);
+    const points = [0.1, 0.22, 0.36, 0.5, 0.64, 0.78, 0.88].map((p) =>
+      Math.max(1, Math.min(Math.floor(dur - 1), Math.floor(dur * p)))
+    );
+    const uniquePoints = [...new Set(points)];
+
+    const probePoint = async (ts: number): Promise<CropValues | null> => {
+      // Normalized limit=0.094 works consistently on 8-bit SDR, 10-bit PQ HDR, and 12-bit sources.
+      // -map 0:v:0 -an -sn -dn skips decoding audio & dozens of subtitle streams for fast reliable probing.
+      const args = [
+        '-hide_banner',
+        '-ss',
+        String(ts),
+        '-i',
+        filePath,
+        '-map',
+        '0:v:0',
+        '-an',
+        '-sn',
+        '-dn',
+        '-frames:v',
+        '14',
+        '-vf',
+        'cropdetect=limit=0.094:round=2:reset=0',
+        '-f',
+        'null',
+        '-',
+      ];
+      const stderr = await new Promise<string>((resolve) => {
+        const child = spawn(ffmpegBin, args, { shell: false, windowsHide: true });
+        let err = '';
+        const timer = setTimeout(() => {
+          child.kill();
+          resolve(err);
+        }, 12000);
+        child.stderr.on('data', (d) => (err += d.toString('utf8')));
+        child.on('error', () => {
+          clearTimeout(timer);
+          resolve('');
+        });
+        child.on('close', () => {
+          clearTimeout(timer);
+          resolve(err);
+        });
+      });
+
+      const matches = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
+      // Scan from last frame backward for a valid non-black frame
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const m = matches[i];
+        const w = Number(m[1]);
+        const h = Number(m[2]);
+        const x = Number(m[3]);
+        const y = Number(m[4]);
+        // Skip completely black / degenerate fade frames
+        if (w < sourceWidth * 0.25 || h < sourceHeight * 0.25) continue;
+        if (w > sourceWidth || h > sourceHeight) continue;
+        return {
+          left: Math.max(0, x),
+          top: Math.max(0, y),
+          right: Math.max(0, sourceWidth - w - x),
+          bottom: Math.max(0, sourceHeight - h - y),
+        };
+      }
+      return null;
+    };
+
+    // Run in bounded batches of 3 for speed on 4K HEVC files
+    const detected: CropValues[] = [];
+    for (let i = 0; i < uniquePoints.length; i += 3) {
+      const batch = uniquePoints.slice(i, i + 3);
+      const batchResults = await Promise.all(batch.map((ts) => probePoint(ts)));
+      for (const r of batchResults) {
+        if (r) detected.push(r);
+      }
+    }
+
+    if (detected.length === 0) {
+      this.appendLog(
+        'warn',
+        'Autocrop',
+        'No valid non-black cropdetect samples returned from FFmpeg; keeping 0 crop.'
+      );
+      return { top: 0, bottom: 0, left: 0, right: 0 };
+    }
+
+    const toEven = (v: number) => Math.max(0, v - (v % 2));
+    const snapNoise = (v: number) => (v <= 4 ? 0 : toEven(v));
+
+    // Use minimum crop across valid non-black sampled points so active picture is never clipped
+    const rawTop = snapNoise(Math.min(...detected.map((d) => d.top)));
+    const rawBottom = snapNoise(Math.min(...detected.map((d) => d.bottom)));
+    const rawLeft = snapNoise(Math.min(...detected.map((d) => d.left)));
+    const rawRight = snapNoise(Math.min(...detected.map((d) => d.right)));
+
+    const result: CropValues = {
+      top: rawTop + rawBottom < sourceHeight - 16 ? rawTop : 0,
+      bottom: rawTop + rawBottom < sourceHeight - 16 ? rawBottom : 0,
+      left: rawLeft + rawRight < sourceWidth - 16 ? rawLeft : 0,
+      right: rawLeft + rawRight < sourceWidth - 16 ? rawRight : 0,
+    };
+    this.appendLog(
+      'info',
+      'Autocrop',
+      `Detected crop across ${detected.length}/${uniquePoints.length} valid points: T=${result.top} B=${result.bottom} L=${result.left} R=${result.right}`
+    );
+    return result;
+  }
+
+  public addJob(config: EncoderConfig): QueueJob {
+    const outputPath = config.inputPath
+      ? this.resolveNonOverwritingOutputPath(config.inputPath, config.container)
+      : config.outputPath;
+    const isAudioOnly = config.video.codec === 'none' || config.probe?.hasVideo === false;
+    const firstAudio = config.audioTracks.find((a) => a.enabled);
+    const audioCodecText = firstAudio
+      ? `${firstAudio.codec === 'libopus' ? 'Opus' : firstAudio.codec === 'libmp3lame' ? 'MP3' : firstAudio.codec === 'pcm_s16le' ? 'WAV' : firstAudio.codec.toUpperCase()}${firstAudio.codec === 'copy' || firstAudio.codec === 'flac' || firstAudio.codec === 'pcm_s16le' ? '' : ` ${firstAudio.bitrateKbps}k`}`
+      : 'Audio';
+    const codecSummary = isAudioOnly
+      ? `Audio Only (${audioCodecText})`
+      : config.video.codec === 'svt_av1_tritium'
+        ? config.video.segmentation?.enabled
+          ? `SVT-AV1-Tritium (P${config.video.tritium.preset} CRF ${config.video.tritium.crf} · ${config.video.segmentation.workers}w)`
+          : `SVT-AV1-Tritium (P${config.video.tritium.preset} CRF ${config.video.tritium.crf})`
+        : config.video.codec;
+    const job: QueueJob = {
+      id: `job_${crypto.randomBytes(4).toString('hex')}`,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      inputName: config.probe?.fileName || path.basename(config.inputPath || 'Untitled'),
+      outputPath,
+      summary: `${codecSummary} · ${config.container.toUpperCase()}`,
+      config: { ...config, outputPath },
+      status: 'pending',
+      progress: 0,
+      fps: 0,
+      speed: '0.0x',
+      eta: '--:--',
+      currentStage: 'Queued',
+    };
+    this.queue.push(job);
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+    return job;
+  }
+
+  public toggleJobEnabled(id: string): void {
+    const job = this.queue.find((j) => j.id === id);
+    if (!job || job.status === 'running') return;
+    job.enabled = !job.enabled;
+    if (!job.enabled && job.status === 'pending') job.status = 'skipped';
+    if (job.enabled && job.status === 'skipped') job.status = 'pending';
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public moveJob(id: string, direction: 'up' | 'down'): void {
+    const idx = this.queue.findIndex((j) => j.id === id);
+    if (idx < 0) return;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= this.queue.length) return;
+    const temp = this.queue[idx];
+    this.queue[idx] = this.queue[swapIdx];
+    this.queue[swapIdx] = temp;
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public removeJob(id: string): void {
+    if (this.activeJobId === id) return;
+    this.queue = this.queue.filter((j) => j.id !== id);
+    const jobTempDir = getJobTempDir(id);
+    if (isPathInsideDir(jobTempDir, TEMP_DIR)) {
+      void safeRemovePath(jobTempDir, 2);
+    }
+    if (!this.queue.some((j) => j.enabled && j.status === 'paused')) {
+      this.isPaused = false;
+    }
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public clearCompleted(): void {
+    const removed = this.queue.filter((j) => j.status === 'completed' || j.status === 'cancelled');
+    this.queue = this.queue.filter((j) => j.status !== 'completed' && j.status !== 'cancelled');
+    for (const j of removed) {
+      const dir = getJobTempDir(j.id);
+      if (isPathInsideDir(dir, TEMP_DIR)) void safeRemovePath(dir, 2);
+    }
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public clearAll(): void {
+    if (this.isRunning) return;
+    for (const j of this.queue) {
+      const dir = getJobTempDir(j.id);
+      if (isPathInsideDir(dir, TEMP_DIR)) void safeRemovePath(dir, 2);
+    }
+    this.queue = [];
+    this.isPaused = false;
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public setPowerConfig(preventSleep: boolean, postQueueAction: PostQueueAction): void {
+    this.preventSleep = preventSleep;
+    this.postQueueAction = postQueueAction;
+    if (this.isRunning) {
+      if (preventSleep) this.enableKeepAwake();
+      else this.disableKeepAwake();
+    }
+    this.saveSessionToDisk(true);
+  }
+
+  public executePowerAction(action: PostQueueAction): void {
+    if (action === 'none') return;
+    this.appendLog('warn', 'Power', `Executing post-queue power action: ${action}`);
+    if (IS_WIN) {
+      if (action === 'shutdown') {
+        spawn('shutdown', ['/s', '/t', '0'], { shell: false, windowsHide: true });
+      } else if (action === 'sleep') {
+        spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], {
+          shell: false,
+          windowsHide: true,
+        });
+      }
+    } else {
+      this.appendLog('info', 'Power', `Power action "${action}" is configured for Windows hosts.`);
+    }
+  }
+
+  private enableKeepAwake(): void {
+    if (!IS_WIN || this.keepAwakeProc) return;
+    const psScript = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SleepGuard {
+  [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+  public static extern uint SetThreadExecutionState(uint esFlags);
+}
+"@
+[SleepGuard]::SetThreadExecutionState(0x80000001) | Out-Null
+while ($true) { Start-Sleep -Seconds 30 }
+`;
+    this.keepAwakeProc = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { shell: false, windowsHide: true }
+    );
+    this.appendLog('info', 'Power', 'Windows keep-awake (SetThreadExecutionState) activated.');
+  }
+
+  private disableKeepAwake(): void {
+    if (this.keepAwakeProc) {
+      const proc = this.keepAwakeProc;
+      this.keepAwakeProc = null;
+      void killProcessTree(proc);
+      this.appendLog('info', 'Power', 'Windows keep-awake released.');
+    }
+  }
+
+  public async startQueue(): Promise<void> {
+    if (this.isRunning) return;
+    this.isRunning = true;
+    this.isPaused = false;
+    if (this.preventSleep) this.enableKeepAwake();
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+
+    let completedNaturally = true;
+    try {
+      for (const job of this.queue) {
+        if (!this.isRunning) {
+          completedNaturally = false;
+          break;
+        }
+        if (!job.enabled) {
+          if (job.status === 'pending') job.status = 'skipped';
+          this.saveSessionToDisk(true);
+          this.broadcastQueue();
+          continue;
+        }
+        if (job.status !== 'pending' && job.status !== 'paused') continue;
+        await this.executeJob(job);
+        if (!this.isRunning) {
+          completedNaturally = false;
+          break;
+        }
+      }
+    } finally {
+      this.isRunning = false;
+      this.activeJobId = null;
+      this.activeChildren.clear();
+      this.disableKeepAwake();
+      if (!this.isPaused && this.queue.some((j) => j.enabled && j.status === 'paused')) {
+        this.isPaused = true;
+      }
+      this.saveSessionToDisk(true);
+      this.broadcastQueue();
+      if (completedNaturally && !this.isPaused && this.postQueueAction !== 'none') {
+        this.broadcast('power_countdown', { action: this.postQueueAction, seconds: 60 });
+      }
+    }
+  }
+
+  private registerChild(proc: ChildProcess): void {
+    this.activeChildren.add(proc);
+  }
+
+  private unregisterChild(proc: ChildProcess): void {
+    this.activeChildren.delete(proc);
+  }
+
+  private async killAllActiveChildren(): Promise<void> {
+    const children = [...this.activeChildren];
+    this.activeChildren.clear();
+    await Promise.all(children.map((c) => killProcessTree(c)));
+  }
+
+  public async pauseQueue(): Promise<void> {
+    this.isRunning = false;
+    this.isPaused = true;
+    const active = this.queue.find((j) => j.id === this.activeJobId);
+    if (active && active.status === 'running') {
+      active.status = 'paused';
+      active.fps = 0;
+      active.speed = '0.0x';
+      active.eta = '--:--';
+      active.currentStage =
+        active.chunksTotal && active.chunksDone !== undefined
+          ? `Paused (${active.chunksDone}/${active.chunksTotal} segments saved)`
+          : 'Paused (Resume ready)';
+    }
+    await this.killAllActiveChildren();
+    if (active) {
+      await safeRemovePath(buildTempOutputPath(active.outputPath), 2);
+    }
+    this.disableKeepAwake();
+    this.appendLog(
+      'warn',
+      'Queue',
+      'Encoding paused. All worker process trees terminated cleanly; completed segments preserved for Resume.'
+    );
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public async stopQueue(): Promise<void> {
+    this.isRunning = false;
+    this.isPaused = false;
+    const active = this.queue.find((j) => j.id === this.activeJobId);
+    if (active && (active.status === 'running' || active.status === 'paused')) {
+      active.status = 'cancelled';
+      active.fps = 0;
+      active.speed = '0.0x';
+      active.eta = '--:--';
+      active.currentStage = 'Cancelled';
+    }
+    await this.killAllActiveChildren();
+    if (active) {
+      await safeRemovePath(buildTempOutputPath(active.outputPath), 2);
+      const jobTempDir = getJobTempDir(active.id);
+      if (isPathInsideDir(jobTempDir, TEMP_DIR)) {
+        await safeRemovePath(jobTempDir, 3);
+      }
+    }
+    this.disableKeepAwake();
+    this.appendLog('warn', 'Queue', 'Encoding stopped by user. Process trees terminated & temp cleaned.');
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
+  public async shutdownCleanly(): Promise<void> {
+    const active = this.queue.find((j) => j.id === this.activeJobId);
+    if (active && active.status === 'running') {
+      active.status = 'paused';
+      active.fps = 0;
+      active.speed = '0.0x';
+      active.eta = '--:--';
+      active.currentStage = 'Paused (Server shutdown)';
+      this.isPaused = true;
+    }
+    this.isRunning = false;
+    await this.killAllActiveChildren();
+    this.disableKeepAwake();
+    this.saveSessionToDisk(true);
+  }
+
+  private buildSingleAudioEncodeArgs(a: AudioTrackConfig): string[] {
+    const args: string[] = ['-c:a:0', a.codec];
+    if (a.codec !== 'copy') {
+      if (a.channelMode === '7.1') args.push('-ac:a:0', '8');
+      else if (a.channelMode === '5.1') args.push('-ac:a:0', '6');
+      else if (a.channelMode === '2.0') args.push('-ac:a:0', '2');
+      else if (a.channelMode === '1.0') args.push('-ac:a:0', '1');
+
+      if (a.codec === 'libopus') {
+        args.push('-b:a:0', `${a.bitrateKbps}k`, '-vbr:a:0', 'on', '-compression_level:a:0', '10');
+        const isMultichannel =
+          a.channelMode === '5.1' ||
+          a.channelMode === '7.1' ||
+          (a.channelMode === 'auto' && a.sourceChannels >= 6);
+        if (isMultichannel) {
+          args.push('-mapping_family:a:0', '1');
+        }
+      } else if (a.codec === 'flac') {
+        args.push('-compression_level:a:0', '8');
+      } else if (a.codec !== 'pcm_s16le') {
+        args.push('-b:a:0', `${a.bitrateKbps}k`);
+      }
+    }
+    return args;
+  }
+
+  private buildAudioSubtitleChapterArgs(
+    cfg: EncoderConfig,
+    sourceInputIndex: number,
+    preEncodedAudioInputMap?: Map<number, number>
+  ): string[] {
+    const args: string[] = [];
+
+    // Audio tracks in exact top-to-bottom order (topmost enabled = Default)
+    const enabledAudio = cfg.audioTracks.filter((a) => a.enabled);
+    enabledAudio.forEach((a, outIdx) => {
+      const preInputIdx = preEncodedAudioInputMap?.get(outIdx);
+      if (preInputIdx !== undefined) {
+        args.push('-map', `${preInputIdx}:a:0`);
+        args.push(`-c:a:${outIdx}`, 'copy');
+      } else {
+        args.push('-map', `${sourceInputIndex}:${a.streamIndex}`);
+        args.push(`-c:a:${outIdx}`, a.codec);
+        if (a.codec !== 'copy') {
+          if (a.channelMode === '7.1') args.push(`-ac:a:${outIdx}`, '8');
+          else if (a.channelMode === '5.1') args.push(`-ac:a:${outIdx}`, '6');
+          else if (a.channelMode === '2.0') args.push(`-ac:a:${outIdx}`, '2');
+          else if (a.channelMode === '1.0') args.push(`-ac:a:${outIdx}`, '1');
+
+          if (a.codec === 'libopus') {
+            args.push(
+              `-b:a:${outIdx}`,
+              `${a.bitrateKbps}k`,
+              `-vbr:a:${outIdx}`,
+              'on',
+              `-compression_level:a:${outIdx}`,
+              '10'
+            );
+            const isMultichannel =
+              a.channelMode === '5.1' ||
+              a.channelMode === '7.1' ||
+              (a.channelMode === 'auto' && a.sourceChannels >= 6);
+            if (isMultichannel) {
+              args.push(`-mapping_family:a:${outIdx}`, '1');
+            }
+          } else if (a.codec === 'flac') {
+            args.push(`-compression_level:a:${outIdx}`, '8');
+          } else if (a.codec !== 'pcm_s16le') {
+            args.push(`-b:a:${outIdx}`, `${a.bitrateKbps}k`);
+          }
+        }
+      }
+      args.push(`-metadata:s:a:${outIdx}`, `language=${a.language}`);
+      if (a.title) args.push(`-metadata:s:a:${outIdx}`, `title=${a.title}`);
+      args.push(`-disposition:a:${outIdx}`, outIdx === 0 ? 'default' : '0');
+    });
+
+    // Subtitles in exact top-to-bottom order (topmost enabled = Default)
+    // Convert mov_text -> srt for MKV and srt/ass/webvtt -> mov_text for MP4 to prevent mux errors
+    const enabledSubs = cfg.subtitleTracks.filter((s) => s.enabled && s.streamIndex >= 0);
+    enabledSubs.forEach((s, outIdx) => {
+      args.push('-map', `${sourceInputIndex}:${s.streamIndex}`);
+      const srcCodec = s.codec.toLowerCase();
+      let subEncoder = 'copy';
+      if (cfg.container === 'mkv' && (srcCodec === 'mov_text' || srcCodec === 'tx3g')) {
+        subEncoder = 'srt';
+      } else if (
+        cfg.container === 'mp4' &&
+        (srcCodec === 'subrip' ||
+          srcCodec === 'srt' ||
+          srcCodec === 'ass' ||
+          srcCodec === 'ssa' ||
+          srcCodec === 'webvtt')
+      ) {
+        subEncoder = 'mov_text';
+      }
+      args.push(`-c:s:${outIdx}`, subEncoder);
+      args.push(`-metadata:s:s:${outIdx}`, `language=${s.language}`);
+      if (s.title) args.push(`-metadata:s:s:${outIdx}`, `title=${s.title}`);
+      const disp =
+        outIdx === 0 ? (s.forced ? 'default+forced' : 'default') : s.forced ? 'forced' : '0';
+      args.push(`-disposition:s:${outIdx}`, disp);
+    });
+
+    args.push('-map_chapters', cfg.copyChapters ? String(sourceInputIndex) : '-1');
+    return args;
+  }
+
+  private async encodeAudioTracksParallel(
+    job: QueueJob,
+    ffmpegBin: string,
+    cfg: EncoderConfig,
+    asciiTempDir: string,
+    checkpoint: JobCheckpoint,
+    writeCheckpoint: () => void,
+    progressRange: [number, number]
+  ): Promise<Map<number, string>> {
+    const result = new Map<number, string>();
+    const enabledAudio = cfg.audioTracks.filter((a) => a.enabled);
+    const transcodeItems = enabledAudio
+      .map((track, outIdx) => ({ track, outIdx }))
+      .filter(({ track }) => track.codec !== 'copy');
+
+    if (transcodeItems.length === 0) return result;
+
+    const audioDir = path.join(asciiTempDir, 'audio');
+    fs.mkdirSync(audioDir, { recursive: true });
+    if (!checkpoint.encodedAudioPaths) checkpoint.encodedAudioPaths = {};
+
+    const pending: Array<{ track: AudioTrackConfig; outIdx: number; outPath: string; tmpPath: string }> = [];
+    for (const item of transcodeItems) {
+      const outPath = path.join(audioDir, `audio_${String(item.outIdx).padStart(2, '0')}.mka`);
+      const tmpPath = path.join(audioDir, `audio_${String(item.outIdx).padStart(2, '0')}.tmp.mka`);
+      await safeRemovePath(tmpPath, 2);
+      if (
+        checkpoint.encodedAudioPaths[item.outIdx] === outPath &&
+        fs.existsSync(outPath) &&
+        fs.statSync(outPath).size > 512
+      ) {
+        result.set(item.outIdx, outPath);
+        this.appendLog(
+          'info',
+          'Recovery',
+          `Reusing cached Audio #${item.outIdx + 1} (${item.track.codec}, ${item.track.language}).`
+        );
+      } else {
+        pending.push({ ...item, outPath, tmpPath });
+      }
+    }
+
+    if (pending.length === 0) return result;
+
+    const durationSec = cfg.probe?.durationSec ?? 0;
+    const [minPct, maxPct] = progressRange;
+    const totalTracks = transcodeItems.length;
+    const completedCountStart = totalTracks - pending.length;
+    let completedCount = completedCountStart;
+
+    const workerCount = Math.min(4, Math.max(1, Math.min(pending.length, Math.max(2, cfg.video.segmentation.workers || 2))));
+    const activeMap = new Map<number, { label: string; pct: number; speed: string }>();
+    let lastBroadcastMs = 0;
+    let cursor = 0;
+    let poolError: Error | null = null;
+
+    this.appendLog(
+      'info',
+      'Audio',
+      `Encoding ${pending.length} audio track(s) in parallel (${workerCount} worker${workerCount > 1 ? 's' : ''})...`
+    );
+
+    const updateAudioProgress = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastBroadcastMs < 500) return;
+      lastBroadcastMs = now;
+
+      let inFlightFrac = 0;
+      const tasks: ActiveTaskProgress[] = [];
+      const sortedEntries = Array.from(activeMap.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [outIdx, st] of sortedEntries) {
+        inFlightFrac += st.pct / 100;
+        tasks.push({
+          id: `audio-${outIdx}`,
+          kind: 'audio',
+          label: st.label,
+          progress: Math.round(st.pct * 10) / 10,
+          detail: st.speed || undefined,
+        });
+      }
+
+      const overallFrac = Math.min(1, (completedCount + inFlightFrac) / Math.max(1, totalTracks));
+      job.progress = Math.max(
+        job.progress,
+        Math.round((minPct + overallFrac * (maxPct - minPct)) * 10) / 10
+      );
+      job.overallStage = `Audio (${completedCount}/${totalTracks})`;
+      job.currentStage =
+        tasks.length > 1
+          ? `Audio · ${tasks.length} parallel (${completedCount}/${totalTracks})`
+          : tasks[0]
+            ? `${tasks[0].label} · ${tasks[0].progress}%`
+            : `Audio (${completedCount}/${totalTracks})`;
+      job.activeTasks = tasks;
+      this.broadcastQueue();
+    };
+
+    const runOneTrack = (item: {
+      track: AudioTrackConfig;
+      outIdx: number;
+      outPath: string;
+      tmpPath: string;
+    }): Promise<void> => {
+      const codecShort =
+        item.track.codec === 'libopus'
+          ? 'Opus'
+          : item.track.codec === 'libmp3lame'
+            ? 'MP3'
+            : item.track.codec.toUpperCase();
+      const chShort =
+        item.track.channelMode === 'auto'
+          ? item.track.sourceLayout || `${item.track.sourceChannels}ch`
+          : item.track.channelMode;
+      const label = `Audio #${item.outIdx + 1} · ${codecShort} ${chShort} (${item.track.language})`;
+
+      const args = [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-stats',
+        '-i',
+        cfg.inputPath,
+        '-map',
+        `0:${item.track.streamIndex}`,
+        '-vn',
+        '-sn',
+        '-dn',
+        ...this.buildSingleAudioEncodeArgs(item.track),
+        '-f',
+        'matroska',
+        item.tmpPath,
+      ];
+
+      this.appendLog('cmd', `Audio #${item.outIdx + 1}`, `${path.basename(ffmpegBin)} ${args.join(' ')}`);
+      activeMap.set(item.outIdx, { label, pct: 0, speed: '' });
+      updateAudioProgress(true);
+
+      return new Promise((resolve, reject) => {
+        const child = spawn(ffmpegBin, args, {
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        this.registerChild(child);
+        let errTail = '';
+
+        child.stderr?.on('data', (chunk: Buffer) => {
+          const text = stripAnsi(chunk.toString('utf8'));
+          errTail = (errTail + text).slice(-1800);
+          const timeMatches = [...text.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
+          const speedMatch = text.match(/speed=\s*(\d+(?:\.\d+)?x)/);
+          if (timeMatches.length > 0 && durationSec > 0) {
+            const tm = timeMatches[timeMatches.length - 1];
+            const curSec = Number(tm[1]) * 3600 + Number(tm[2]) * 60 + Number(tm[3]);
+            const pct = Math.min(99.9, Math.max(0, (curSec / durationSec) * 100));
+            const speed = speedMatch ? speedMatch[1] : activeMap.get(item.outIdx)?.speed || '';
+            activeMap.set(item.outIdx, { label, pct, speed });
+            if (speed) job.speed = speed;
+            updateAudioProgress(false);
+          }
+        });
+
+        child.on('error', (err) => {
+          this.unregisterChild(child);
+          reject(err);
+        });
+
+        child.on('close', (code) => {
+          this.unregisterChild(child);
+          if (job.status === 'cancelled' || job.status === 'paused') {
+            resolve();
+            return;
+          }
+          if (code === 0 && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 512) {
+            fs.renameSync(item.tmpPath, item.outPath);
+            result.set(item.outIdx, item.outPath);
+            checkpoint.encodedAudioPaths = {
+              ...(checkpoint.encodedAudioPaths || {}),
+              [item.outIdx]: item.outPath,
+            };
+            completedCount++;
+            writeCheckpoint();
+            this.appendLog(
+              'success',
+              'Audio',
+              `Completed ${label} (100%) — ${completedCount}/${totalTracks} audio track(s) done.`
+            );
+            resolve();
+          } else {
+            reject(
+              new Error(
+                `Audio #${item.outIdx + 1} encode failed (code ${code}): ${errTail.slice(-350)}`
+              )
+            );
+          }
+        });
+      });
+    };
+
+    const workerLoop = async () => {
+      while (job.status === 'running' && !poolError) {
+        const idx = cursor++;
+        if (idx >= pending.length) break;
+        const item = pending[idx];
+        try {
+          await runOneTrack(item);
+        } catch (err) {
+          await safeRemovePath(item.tmpPath, 2);
+          if (job.status === 'running' && !poolError) {
+            poolError = err instanceof Error ? err : new Error(String(err));
+            await this.killAllActiveChildren();
+          }
+        } finally {
+          activeMap.delete(item.outIdx);
+          if (job.status === 'running') updateAudioProgress(true);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+    if (poolError) throw poolError;
+    return result;
+  }
+
+  private runSimplePipe(
+    job: QueueJob,
+    srcBin: string,
+    srcArgs: string[],
+    dstBin: string,
+    dstArgs: string[],
+    stageLabel: string,
+    options?: {
+      taskId?: string;
+      taskLabel?: string;
+      durationSec?: number;
+      progressRange?: [number, number];
+    }
+  ): Promise<void> {
+    const taskId = options?.taskId || 'prepare-pipe';
+    const taskLabel = options?.taskLabel || stageLabel;
+    const durationSec = options?.durationSec ?? job.config.probe?.durationSec ?? 0;
+    const [minPct, maxPct] = options?.progressRange ?? [job.progress, Math.min(5, job.progress + 2)];
+
+    job.overallStage = stageLabel;
+    job.currentStage = stageLabel;
+    job.activeTasks = [{ id: taskId, kind: 'prepare', label: taskLabel, progress: 0 }];
+    this.broadcastQueue();
+    this.appendLog(
+      'cmd',
+      path.basename(dstBin),
+      `${path.basename(srcBin)} ${srcArgs.join(' ')} | ${path.basename(dstBin)} ${dstArgs.join(' ')}`
+    );
+
+    return new Promise((resolve, reject) => {
+      const src = spawn(srcBin, srcArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const dst = spawn(dstBin, dstArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+      this.registerChild(src);
+      this.registerChild(dst);
+
+      let srcErr = '';
+      let dstErr = '';
+      let settled = false;
+      let srcDone = false;
+      let dstDone = false;
+      let srcCode: number | null = null;
+      let dstCode: number | null = null;
+      let lastBroadcastMs = 0;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          src.kill();
+        } catch {
+          // ignore
+        }
+        try {
+          dst.kill();
+        } catch {
+          // ignore
+        }
+        this.unregisterChild(src);
+        this.unregisterChild(dst);
+        reject(err);
+      };
+
+      const checkDone = () => {
+        if (settled || !srcDone || !dstDone) return;
+        settled = true;
+        this.unregisterChild(src);
+        this.unregisterChild(dst);
+        if (job.status === 'cancelled' || job.status === 'paused') {
+          resolve();
+          return;
+        }
+        if (dstCode === 0 && (srcCode === 0 || srcCode === null)) {
+          job.progress = Math.max(job.progress, maxPct);
+          job.activeTasks = [{ id: taskId, kind: 'prepare', label: taskLabel, progress: 100 }];
+          this.broadcastQueue();
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `${path.basename(dstBin)} exited (${dstCode}), ${path.basename(srcBin)} exited (${srcCode}): ${(dstErr || srcErr).slice(-350)}`
+            )
+          );
+        }
+      };
+
+      src.stdout?.pipe(dst.stdin!);
+      dst.stdin?.on('error', () => {
+        // Ignore EPIPE if consumer exits early
+      });
+      src.stderr?.on('data', (d: Buffer) => {
+        const text = stripAnsi(d.toString('utf8'));
+        srcErr = (srcErr + text).slice(-1500);
+        if (durationSec > 0) {
+          const timeMatches = [...text.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
+          if (timeMatches.length > 0) {
+            const now = Date.now();
+            if (now - lastBroadcastMs >= 450) {
+              lastBroadcastMs = now;
+              const tm = timeMatches[timeMatches.length - 1];
+              const curSec = Number(tm[1]) * 3600 + Number(tm[2]) * 60 + Number(tm[3]);
+              const frac = Math.min(1, Math.max(0, curSec / durationSec));
+              const taskPct = Math.round(frac * 1000) / 10;
+              const speedMatch = text.match(/speed=\s*(\d+(?:\.\d+)?x)/);
+              const fpsMatch = text.match(/fps=\s*(\d+(?:\.\d+)?)/);
+              const detail = speedMatch ? speedMatch[1] : fpsMatch ? `${fpsMatch[1]} fps` : undefined;
+              if (fpsMatch) job.fps = Number(fpsMatch[1]);
+              if (speedMatch) job.speed = speedMatch[1];
+              job.progress = Math.max(
+                job.progress,
+                Math.round((minPct + frac * (maxPct - minPct)) * 10) / 10
+              );
+              job.activeTasks = [
+                { id: taskId, kind: 'prepare', label: taskLabel, progress: taskPct, detail },
+              ];
+              job.currentStage = `${taskLabel} · ${taskPct}%`;
+              this.broadcastQueue();
+            }
+          }
+        }
+      });
+      dst.stderr?.on('data', (d) => {
+        dstErr = (dstErr + d.toString()).slice(-1500);
+      });
+      src.on('error', fail);
+      dst.on('error', fail);
+      src.on('close', (code) => {
+        srcDone = true;
+        srcCode = code;
+        checkDone();
+      });
+      dst.on('close', (code) => {
+        dstDone = true;
+        dstCode = code;
+        if (code !== 0 && !srcDone) {
+          try {
+            src.kill();
+          } catch {
+            // ignore
+          }
+        }
+        checkDone();
+      });
+    });
+  }
+
+  private runTritiumPipedEncode(
+    job: QueueJob,
+    ffmpegBin: string,
+    ffmpegArgs: string[],
+    svtBin: string,
+    svtArgs: string[],
+    totalFrames: number,
+    sourceFps: number,
+    progressRange: [number, number] = [0, 95]
+  ): Promise<void> {
+    const [minPct, maxPct] = progressRange;
+    job.overallStage = 'SVT-AV1-Tritium';
+    job.currentStage = 'Encoding video (SVT-AV1-Tritium)...';
+    job.activeTasks = [{ id: 'tritium', kind: 'video', label: 'SVT-AV1-Tritium', progress: 0 }];
+    this.broadcastQueue();
+    this.appendLog(
+      'cmd',
+      'SvtAv1EncApp',
+      `${path.basename(ffmpegBin)} ${ffmpegArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
+    );
+
+    return new Promise((resolve, reject) => {
+      const ff = spawn(ffmpegBin, ffmpegArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const svt = spawn(svtBin, svtArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      this.registerChild(ff);
+      this.registerChild(svt);
+
+      let ffErr = '';
+      let svtErr = '';
+      let lineBuf = '';
+      let lastPct = -1;
+      let lastFrames = -1;
+      let lastBroadcastMs = 0;
+      let settled = false;
+      let ffDone = false;
+      let svtDone = false;
+      let ffCode: number | null = null;
+      let svtCode: number | null = null;
+      const startTimeMs = Date.now();
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          ff.kill();
+        } catch {
+          // ignore
+        }
+        try {
+          svt.kill();
+        } catch {
+          // ignore
+        }
+        this.unregisterChild(ff);
+        this.unregisterChild(svt);
+        reject(err);
+      };
+
+      const checkDone = () => {
+        if (settled || !ffDone || !svtDone) return;
+        settled = true;
+        this.unregisterChild(ff);
+        this.unregisterChild(svt);
+        if (job.status === 'cancelled' || job.status === 'paused') {
+          resolve();
+          return;
+        }
+        if (svtCode === 0 && (ffCode === 0 || ffCode === null)) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `SVT-AV1-Tritium exited (${svtCode}), ffmpeg exited (${ffCode}): ${stripAnsi(svtErr || ffErr).slice(-500)}`
+            )
+          );
+        }
+      };
+
+      const handleSvtChunk = (chunk: Buffer) => {
+        const clean = stripAnsi(chunk.toString('utf8'));
+        svtErr = (svtErr + clean).slice(-2500);
+        lineBuf = (lineBuf + clean).slice(-450);
+
+        const matches = [
+          ...lineBuf.matchAll(
+            /Encoding(?::|\s+frame)\s+(\d+)(?:\s*\/\s*\d+)?(?:\s*Frames)?(?:\s*@\s*(\d+(?:\.\d+)?)\s*(fps|fpm|f\/s))?/gi
+          ),
+        ];
+        if (matches.length > 0) {
+          const last = matches[matches.length - 1];
+          const encodedFrames = Number(last[1]);
+          const elapsedSec = Math.max(0.5, (Date.now() - startTimeMs) / 1000);
+          let curFps = encodedFrames / elapsedSec;
+          if (last[2]) {
+            const rawRate = Number(last[2]);
+            const unit = (last[3] || 'fps').toLowerCase();
+            curFps = unit === 'fpm' ? rawRate / 60 : rawRate;
+          }
+
+          const frac = totalFrames > 0 ? Math.min(1, Math.max(0, encodedFrames / totalFrames)) : 0;
+          const taskPct = Math.round(frac * 1000) / 10;
+          const pct =
+            totalFrames > 0
+              ? Math.min(maxPct, Math.max(minPct, Math.round((minPct + frac * (maxPct - minPct)) * 10) / 10))
+              : job.progress;
+          job.fps = Math.round(curFps * 100) / 100;
+          if (sourceFps > 0 && curFps > 0) {
+            job.speed = `${(curFps / sourceFps).toFixed(2)}x`;
+          }
+          if (totalFrames > 0 && curFps > 0) {
+            const remSec = Math.max(0, Math.round((totalFrames - encodedFrames) / curFps));
+            job.eta = formatEta(remSec);
+          }
+          job.overallStage = 'SVT-AV1-Tritium';
+          job.currentStage =
+            totalFrames > 0
+              ? `SVT-AV1-Tritium · ${encodedFrames.toLocaleString('en-US')} / ${totalFrames.toLocaleString('en-US')} f`
+              : `SVT-AV1-Tritium · ${encodedFrames.toLocaleString('en-US')} f`;
+          job.activeTasks = [
+            {
+              id: 'tritium',
+              kind: 'video',
+              label: 'SVT-AV1-Tritium',
+              progress: taskPct,
+              detail: `${curFps.toFixed(1)} fps`,
+            },
+          ];
+
+          const now = Date.now();
+          if (pct !== lastPct || (encodedFrames !== lastFrames && now - lastBroadcastMs >= 1000)) {
+            lastPct = pct;
+            lastFrames = encodedFrames;
+            lastBroadcastMs = now;
+            job.progress = pct;
+            this.broadcastQueue();
+          }
+        }
+      };
+
+      ff.stdout?.pipe(svt.stdin!);
+      svt.stdin?.on('error', () => {
+        // Ignore EPIPE when SvtAv1EncApp terminates early
+      });
+      ff.stderr?.on('data', (d) => {
+        ffErr = (ffErr + d.toString()).slice(-1500);
+      });
+      svt.stdout?.on('data', handleSvtChunk);
+      svt.stderr?.on('data', handleSvtChunk);
+
+      ff.on('error', fail);
+      svt.on('error', fail);
+      ff.on('close', (code) => {
+        ffDone = true;
+        ffCode = code;
+        checkDone();
+      });
+      svt.on('close', (code) => {
+        svtDone = true;
+        svtCode = code;
+        if (code !== 0 && !ffDone) {
+          try {
+            ff.kill();
+          } catch {
+            // ignore
+          }
+        }
+        checkDone();
+      });
+    });
+  }
+
+  private probeVideoPacketIndex(
+    job: QueueJob,
+    ffprobeBin: string,
+    inputPath: string
+  ): Promise<{ packetPts: number[]; keyframeIndices: number[] }> {
+    const durationSec = job.config.probe?.durationSec ?? 0;
+    job.overallStage = 'Keyframe Index (ffprobe)';
+    job.currentStage = 'Indexing video keyframes (ffprobe)...';
+    job.activeTasks = [{ id: 'index', kind: 'prepare', label: 'Keyframe Index (ffprobe)', progress: 0 }];
+    this.broadcastQueue();
+    const args = [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'packet=pts_time,dts_time,flags',
+      '-of',
+      'compact=p=0',
+      inputPath,
+    ];
+    this.appendLog('cmd', 'ffprobe', `${path.basename(ffprobeBin)} ${args.join(' ')}`);
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(ffprobeBin, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.registerChild(child);
+
+      const packets: Array<{ pts: number; isKey: boolean; order: number }> = [];
+      let lineBuf = '';
+      let stderrTail = '';
+      let order = 0;
+      let lastBroadcastMs = 0;
+      let maxSeenPts = 0;
+
+      const parseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const ptsMatch = trimmed.match(/pts_time=([0-9eE.+-]+)/);
+        const dtsMatch = trimmed.match(/dts_time=([0-9eE.+-]+)/);
+        const flagsMatch = trimmed.match(/flags=([^|]+)/);
+        const rawTime = ptsMatch ? Number(ptsMatch[1]) : dtsMatch ? Number(dtsMatch[1]) : NaN;
+        if (!Number.isFinite(rawTime)) return;
+        if (rawTime > maxSeenPts) maxSeenPts = rawTime;
+        const isKey = Boolean(flagsMatch && flagsMatch[1].includes('K'));
+        packets.push({ pts: rawTime, isKey, order: order++ });
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        lineBuf += chunk.toString('utf8');
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() ?? '';
+        for (const l of lines) parseLine(l);
+
+        const now = Date.now();
+        if (durationSec > 0 && now - lastBroadcastMs >= 450) {
+          lastBroadcastMs = now;
+          const frac = Math.min(0.99, Math.max(0, maxSeenPts / durationSec));
+          const pct = Math.round(frac * 1000) / 10;
+          job.activeTasks = [
+            {
+              id: 'index',
+              kind: 'prepare',
+              label: 'Keyframe Index (ffprobe)',
+              progress: pct,
+              detail: `${packets.length.toLocaleString('en-US')} f`,
+            },
+          ];
+          job.currentStage = `Indexing keyframes · ${pct}%`;
+          this.broadcastQueue();
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000);
+      });
+      child.on('error', (err) => {
+        this.unregisterChild(child);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        this.unregisterChild(child);
+        if (lineBuf) parseLine(lineBuf);
+        if (job.status === 'cancelled' || job.status === 'paused') {
+          resolve({ packetPts: [], keyframeIndices: [] });
+          return;
+        }
+        if (code !== 0) {
+          reject(new Error(`ffprobe packet index failed (${code}): ${stderrTail.slice(-300)}`));
+          return;
+        }
+        packets.sort((a, b) => (a.pts !== b.pts ? a.pts - b.pts : a.order - b.order));
+        const packetPts: number[] = new Array(packets.length);
+        const keyframeIndices: number[] = [];
+        for (let i = 0; i < packets.length; i++) {
+          packetPts[i] = packets[i].pts;
+          if (packets[i].isKey) keyframeIndices.push(i);
+        }
+        job.activeTasks = [
+          {
+            id: 'index',
+            kind: 'prepare',
+            label: 'Keyframe Index (ffprobe)',
+            progress: 100,
+            detail: `${packets.length.toLocaleString('en-US')} f`,
+          },
+        ];
+        this.broadcastQueue();
+        resolve({ packetPts, keyframeIndices });
+      });
+    });
+  }
+
+  private async probeRpuFrameCount(doviBin: string, rpuPath: string): Promise<number | null> {
+    try {
+      const { stdout, stderr } = await execFileAsync(doviBin, ['info', '-i', rpuPath, '-s'], {
+        timeout: 20_000,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const combined = `${stdout}\n${stderr}`;
+      const m = combined.match(/Frames:\s*(\d+)/i);
+      return m ? Number(m[1]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async sliceDolbyVisionRpu(
+    job: QueueJob,
+    doviBin: string,
+    masterRpuPath: string,
+    startFrame: number,
+    endFrame: number,
+    totalRpuFrames: number,
+    outRpuPath: string
+  ): Promise<string | null> {
+    if (totalRpuFrames <= 0 || startFrame >= totalRpuFrames) return null;
+    const clampedEnd = Math.min(endFrame, totalRpuFrames - 1);
+    if (startFrame === 0 && clampedEnd >= totalRpuFrames - 1) {
+      return masterRpuPath;
+    }
+
+    const removeRanges: string[] = [];
+    if (startFrame > 0) {
+      removeRanges.push(startFrame - 1 === 0 ? '0' : `0-${startFrame - 1}`);
+    }
+    if (clampedEnd + 1 <= totalRpuFrames - 1) {
+      removeRanges.push(
+        clampedEnd + 1 === totalRpuFrames - 1
+          ? `${clampedEnd + 1}`
+          : `${clampedEnd + 1}-${totalRpuFrames - 1}`
+      );
+    }
+
+    const editJsonPath = `${outRpuPath}.edit.json`;
+    const tmpRpuPath = `${outRpuPath}.tmp.bin`;
+    writeJsonAtomic(editJsonPath, { remove: removeRanges });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          doviBin,
+          ['editor', '-i', masterRpuPath, '-j', editJsonPath, '-o', tmpRpuPath],
+          { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
+        );
+        this.registerChild(child);
+        let errBuf = '';
+        child.stderr?.on('data', (d: Buffer) => {
+          errBuf = (errBuf + d.toString('utf8')).slice(-600);
+        });
+        child.on('error', (err) => {
+          this.unregisterChild(child);
+          reject(err);
+        });
+        child.on('close', (code) => {
+          this.unregisterChild(child);
+          if (job.status === 'cancelled' || job.status === 'paused') {
+            resolve();
+            return;
+          }
+          if (code === 0) resolve();
+          else reject(new Error(`dovi_tool editor exited (${code}): ${errBuf}`));
+        });
+      });
+
+      if (job.status !== 'running') {
+        await safeRemovePath(tmpRpuPath, 2);
+        return null;
+      }
+      if (!fs.existsSync(tmpRpuPath) || fs.statSync(tmpRpuPath).size === 0) {
+        throw new Error(`dovi_tool editor produced empty RPU for frames ${startFrame}-${clampedEnd}`);
+      }
+      fs.renameSync(tmpRpuPath, outRpuPath);
+      return outRpuPath;
+    } finally {
+      await safeRemovePath(editJsonPath, 2);
+    }
+  }
+
+  private sliceHdr10PlusJson(
+    masterHdr10pObj: Record<string, unknown>,
+    startFrame: number,
+    endFrame: number,
+    outJsonPath: string
+  ): string | null {
+    const scenes = masterHdr10pObj.SceneInfo;
+    if (!Array.isArray(scenes) || startFrame >= scenes.length) return null;
+    const sliced = scenes.slice(startFrame, endFrame + 1);
+    if (sliced.length === 0) return null;
+    const reindexed = sliced.map((entry, idx) =>
+      entry && typeof entry === 'object'
+        ? { ...(entry as Record<string, unknown>), SequenceFrameIndex: idx }
+        : entry
+    );
+    writeJsonAtomic(outJsonPath, {
+      ...masterHdr10pObj,
+      SceneInfo: reindexed,
+    });
+    return outJsonPath;
+  }
+
+  private runTritiumChunkPipe(
+    job: QueueJob,
+    ffmpegBin: string,
+    ffmpegArgs: string[],
+    svtBin: string,
+    svtArgs: string[],
+    chunkIndex: number,
+    expectedFrames: number,
+    onProgress: (chunkIndex: number, framesDone: number, fps: number) => void
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const ff = spawn(ffmpegBin, ffmpegArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const svt = spawn(svtBin, svtArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      this.registerChild(ff);
+      this.registerChild(svt);
+
+      let ffErr = '';
+      let svtErr = '';
+      let lineBuf = '';
+      let settled = false;
+      let ffDone = false;
+      let svtDone = false;
+      let ffCode: number | null = null;
+      let svtCode: number | null = null;
+      const startTimeMs = Date.now();
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          ff.kill();
+        } catch {
+          // ignore
+        }
+        try {
+          svt.kill();
+        } catch {
+          // ignore
+        }
+        this.unregisterChild(ff);
+        this.unregisterChild(svt);
+        reject(err);
+      };
+
+      const checkDone = () => {
+        if (settled || !ffDone || !svtDone) return;
+        settled = true;
+        this.unregisterChild(ff);
+        this.unregisterChild(svt);
+        if (job.status === 'cancelled' || job.status === 'paused') {
+          resolve();
+          return;
+        }
+        if (svtCode === 0 && (ffCode === 0 || ffCode === null)) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `Chunk #${chunkIndex} failed: SvtAv1EncApp (${svtCode}), ffmpeg (${ffCode}): ${stripAnsi(svtErr || ffErr).slice(-400)}`
+            )
+          );
+        }
+      };
+
+      const handleSvtChunk = (chunk: Buffer) => {
+        const clean = stripAnsi(chunk.toString('utf8'));
+        svtErr = (svtErr + clean).slice(-2000);
+        lineBuf = (lineBuf + clean).slice(-450);
+
+        const matches = [
+          ...lineBuf.matchAll(
+            /Encoding(?::|\s+frame)\s+(\d+)(?:\s*\/\s*\d+)?(?:\s*Frames)?(?:\s*@\s*(\d+(?:\.\d+)?)\s*(fps|fpm|f\/s))?/gi
+          ),
+        ];
+        if (matches.length > 0) {
+          const last = matches[matches.length - 1];
+          const encodedFrames = Math.min(expectedFrames, Number(last[1]));
+          const elapsedSec = Math.max(0.5, (Date.now() - startTimeMs) / 1000);
+          let curFps = encodedFrames / elapsedSec;
+          if (last[2]) {
+            const rawRate = Number(last[2]);
+            const unit = (last[3] || 'fps').toLowerCase();
+            curFps = unit === 'fpm' ? rawRate / 60 : rawRate;
+          }
+          onProgress(chunkIndex, encodedFrames, curFps);
+        }
+      };
+
+      ff.stdout?.pipe(svt.stdin!);
+      svt.stdin?.on('error', () => {
+        // Ignore EPIPE on early termination
+      });
+      ff.stderr?.on('data', (d: Buffer) => {
+        ffErr = (ffErr + d.toString('utf8')).slice(-1200);
+      });
+      svt.stdout?.on('data', handleSvtChunk);
+      svt.stderr?.on('data', handleSvtChunk);
+
+      ff.on('error', fail);
+      svt.on('error', fail);
+      ff.on('close', (code) => {
+        ffDone = true;
+        ffCode = code;
+        checkDone();
+      });
+      svt.on('close', (code) => {
+        svtDone = true;
+        svtCode = code;
+        if (code !== 0 && !ffDone) {
+          try {
+            ff.kill();
+          } catch {
+            // ignore
+          }
+        }
+        checkDone();
+      });
+    });
+  }
+
+  private async executeJob(job: QueueJob): Promise<void> {
+    this.activeJobId = job.id;
+    const isResuming = job.status === 'paused';
+    job.status = 'running';
+    job.errorMessage = undefined;
+    if (!isResuming) {
+      job.progress = 0;
+    }
+    job.currentStage = isResuming
+      ? 'Resuming from checkpoint...'
+      : 'Initializing ASCII temp workspace...';
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+
+    const asciiTempDir = getJobTempDir(job.id);
+    if (!isPathInsideDir(asciiTempDir, TEMP_DIR)) {
+      throw new Error('Unsafe temp path rejected');
+    }
+    fs.mkdirSync(asciiTempDir, { recursive: true });
+
+    const cfg = job.config;
+    const configSignature = computeJobSignature(cfg);
+    const checkpointPath = path.join(asciiTempDir, 'checkpoint.json');
+    const finalTmpOut = buildTempOutputPath(job.outputPath);
+
+    let checkpoint: JobCheckpoint = {
+      jobId: job.id,
+      configSignature,
+      extractedRpuPath: null,
+      rpuFrameCount: null,
+      extractedHdr10pPath: null,
+      totalSourceFrames: null,
+      segments: null,
+      completedChunks: [],
+      encodedVideoPath: null,
+      lastError: null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const writeCheckpoint = () => {
+      try {
+        checkpoint.updatedAt = new Date().toISOString();
+        writeJsonAtomic(checkpointPath, checkpoint);
+      } catch {
+        // Ignore checkpoint write failures
+      }
+    };
+
+    // Signature-validated checkpoint load: reuse valid temp state on resume, or wipe if config changed
+    if (fs.existsSync(checkpointPath)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(checkpointPath, 'utf8')) as Partial<JobCheckpoint>;
+        if (saved.configSignature === configSignature) {
+          checkpoint = { ...checkpoint, ...saved, lastError: null };
+        } else {
+          this.appendLog(
+            'info',
+            'Recovery',
+            'Settings changed since previous checkpoint — resetting temp workspace cleanly.'
+          );
+          await safeRemovePath(asciiTempDir, 3);
+          fs.mkdirSync(asciiTempDir, { recursive: true });
+        }
+      } catch {
+        // Ignore corrupt checkpoint JSON
+      }
+    }
+    writeCheckpoint();
+
+    const commitFinalOutput = async (): Promise<void> => {
+      if (!fs.existsSync(finalTmpOut) || fs.statSync(finalTmpOut).size === 0) {
+        throw new Error('Muxed temporary output file missing or empty.');
+      }
+      try {
+        fs.renameSync(finalTmpOut, job.outputPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code || '';
+        if (code === 'EACCES' || code === 'EPERM') {
+          throw new Error(
+            `Windows Defender Controlled Folder Access blocked saving "${job.outputPath}" (${code}). Allow this app in Windows Security → Ransomware protection, or save to another folder.`
+          );
+        }
+        throw err;
+      }
+    };
+
+    let preEncodedAudioFiles = new Map<number, string>();
+
+    const buildPreEncodedAudioInputs = (
+      baseInputCount: number
+    ): { extraInputArgs: string[]; inputIdxMap: Map<number, number> } => {
+      const extraInputArgs: string[] = [];
+      const inputIdxMap = new Map<number, number>();
+      let nextIdx = baseInputCount;
+      const sorted = Array.from(preEncodedAudioFiles.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [outIdx, filePath] of sorted) {
+        if (fs.existsSync(filePath)) {
+          extraInputArgs.push('-i', filePath);
+          inputIdxMap.set(outIdx, nextIdx++);
+        }
+      }
+      return { extraInputArgs, inputIdxMap };
+    };
+
+    const hasTranscodedAudio = cfg.audioTracks.some((a) => a.enabled && a.codec !== 'copy');
+    const videoProgressStart = hasTranscodedAudio ? 15 : 5;
+    const sdrToHdrActive = isSdrToHdrActive(cfg);
+    const hdrContainerArgs: string[] = sdrToHdrActive
+      ? [
+          '-color_primaries',
+          'bt2020',
+          '-color_trc',
+          cfg.hdr.sdrToHdr.transfer === 'hlg' ? 'arib-std-b67' : 'smpte2084',
+          '-colorspace',
+          'bt2020nc',
+          '-color_range',
+          'tv',
+        ]
+      : [];
+
+    const muxVideoToFinalAtomically = async (encodedVideoPath: string): Promise<void> => {
+      if (job.status !== 'running') return;
+      await safeRemovePath(finalTmpOut, 2);
+      const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(2);
+      const muxArgs = [
+        '-y',
+        '-i',
+        encodedVideoPath,
+        '-i',
+        cfg.inputPath,
+        ...extraInputArgs,
+        '-map',
+        '0:v:0',
+        '-c:v',
+        'copy',
+        ...hdrContainerArgs,
+        ...this.buildAudioSubtitleChapterArgs(cfg, 1, inputIdxMap),
+        finalTmpOut,
+      ];
+      await this.spawnTrackedProcess(job, ffmpegBin, muxArgs, cfg.probe?.durationSec ?? 0, {
+        stageLabel: 'Muxing video, audio, subtitles & chapters...',
+        progressRange: [95, 99],
+        taskId: 'mux',
+        taskKind: 'mux',
+        taskLabel: `${cfg.container.toUpperCase()} Muxing`,
+      });
+      if (job.status === 'running') {
+        await commitFinalOutput();
+      }
+    };
+
+    const ffmpegBin = getToolBinaryPath('ffmpeg');
+
+    try {
+      if (!fs.existsSync(ffmpegBin)) {
+        throw new Error('ffmpeg binary missing in ./tools/. Install tools first.');
+      }
+
+      const outDir = path.dirname(job.outputPath);
+      try {
+        fs.mkdirSync(outDir, { recursive: true });
+        const writeProbe = path.join(outDir, `.mn_write_test_${Date.now()}.tmp`);
+        fs.writeFileSync(writeProbe, 'ok');
+        fs.unlinkSync(writeProbe);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code || '';
+        if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+          throw new Error(
+            `Windows blocked writing to "${outDir}" (${code}). Usually caused by Windows Defender Controlled Folder Access (Ransomware protection). Choose an unprotected output folder (e.g. D:\\Encoded) or allow ffmpeg.exe & Muted Noise Media Encoder.exe in Windows Security → Ransomware protection.`
+          );
+        }
+        throw err;
+      }
+
+      // Dedicated Audio-Only pipeline (Video Codec: None or audio-only source file)
+      if (cfg.video.codec === 'none' || cfg.probe?.hasVideo === false) {
+        const enabledAudio = cfg.audioTracks.filter((a) => a.enabled);
+        if (enabledAudio.length === 0) {
+          throw new Error('No audio tracks enabled for audio-only export.');
+        }
+
+        await safeRemovePath(finalTmpOut, 2);
+
+        if (enabledAudio.length === 1) {
+          const track = enabledAudio[0];
+          const codecShort =
+            track.codec === 'libopus'
+              ? 'Opus'
+              : track.codec === 'libmp3lame'
+                ? 'MP3'
+                : track.codec === 'pcm_s16le'
+                  ? 'WAV'
+                  : track.codec.toUpperCase();
+          const chShort =
+            track.channelMode === 'auto'
+              ? track.sourceLayout || `${track.sourceChannels}ch`
+              : track.channelMode;
+          const args: string[] = [
+            '-y',
+            '-i',
+            cfg.inputPath,
+            '-vn',
+            '-sn',
+            '-dn',
+            '-map',
+            `0:${track.streamIndex}`,
+            ...this.buildSingleAudioEncodeArgs(track),
+            '-map_metadata',
+            '0',
+          ];
+          if (track.language && track.language !== 'und') {
+            args.push('-metadata:s:a:0', `language=${track.language}`);
+          }
+          if (track.title) {
+            args.push('-metadata:s:a:0', `title=${track.title}`);
+          }
+          if (cfg.container === 'mka') {
+            args.push('-disposition:a:0', 'default');
+            args.push('-map_chapters', cfg.copyChapters ? '0' : '-1');
+          }
+          args.push(finalTmpOut);
+
+          await this.spawnTrackedProcess(job, ffmpegBin, args, cfg.probe?.durationSec ?? 0, {
+            stageLabel: `Audio · ${codecShort} ${chShort} → .${cfg.container}`,
+            progressRange: [0, 99],
+            taskId: 'audio-0',
+            taskKind: 'audio',
+            taskLabel: `Audio · ${codecShort} ${chShort} (${cfg.container.toUpperCase()})`,
+          });
+          if (job.status === 'running') {
+            await commitFinalOutput();
+          }
+        } else {
+          // Multiple audio tracks (e.g., MKA): encode in parallel, then mux cleanly with metadata & chapters
+          if (hasTranscodedAudio) {
+            preEncodedAudioFiles = await this.encodeAudioTracksParallel(
+              job,
+              ffmpegBin,
+              cfg,
+              asciiTempDir,
+              checkpoint,
+              writeCheckpoint,
+              [0, 92]
+            );
+            if (job.status !== 'running') return;
+          }
+          const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(1);
+          const audioOnlyCfg: EncoderConfig = { ...cfg, subtitleTracks: [] };
+          const muxArgs = [
+            '-y',
+            '-i',
+            cfg.inputPath,
+            ...extraInputArgs,
+            '-vn',
+            '-sn',
+            '-dn',
+            '-map_metadata',
+            '0',
+            ...this.buildAudioSubtitleChapterArgs(audioOnlyCfg, 0, inputIdxMap),
+            finalTmpOut,
+          ];
+          await this.spawnTrackedProcess(job, ffmpegBin, muxArgs, cfg.probe?.durationSec ?? 0, {
+            stageLabel: `Muxing ${enabledAudio.length} audio tracks (${cfg.container.toUpperCase()})...`,
+            progressRange: [92, 99],
+            taskId: 'mux',
+            taskKind: 'mux',
+            taskLabel: `${cfg.container.toUpperCase()} Audio Mux`,
+          });
+          if (job.status === 'running') {
+            await commitFinalOutput();
+          }
+        }
+
+        if (job.status === 'running') {
+          job.status = 'completed';
+          job.progress = 100;
+          job.eta = '00:00';
+          job.currentStage = 'Completed';
+          job.overallStage = 'Completed';
+          job.activeTasks = [];
+          this.appendLog('success', 'Encoder', `Completed: ${job.outputPath}`);
+        }
+        return;
+      }
+
+      // Fast-path resume: if encoded video already finished cleanly before a pause/crash during muxing
+      if (
+        checkpoint.encodedVideoPath &&
+        fs.existsSync(checkpoint.encodedVideoPath) &&
+        fs.statSync(checkpoint.encodedVideoPath).size > 4096
+      ) {
+        this.appendLog(
+          'info',
+          'Recovery',
+          `Reusing completed video bitstream (${path.basename(checkpoint.encodedVideoPath)}) — jumping straight to audio/muxing.`
+        );
+        if (hasTranscodedAudio) {
+          preEncodedAudioFiles = await this.encodeAudioTracksParallel(
+            job,
+            ffmpegBin,
+            cfg,
+            asciiTempDir,
+            checkpoint,
+            writeCheckpoint,
+            [90, 95]
+          );
+          if (job.status !== 'running') return;
+        }
+        await muxVideoToFinalAtomically(checkpoint.encodedVideoPath);
+        if (job.status === 'running') {
+          job.status = 'completed';
+          job.progress = 100;
+          job.eta = '00:00';
+          job.currentStage = 'Completed';
+          job.overallStage = 'Completed';
+          job.activeTasks = [];
+          this.appendLog('success', 'Encoder', `Completed: ${job.outputPath}`);
+        }
+        return;
+      }
+
+      let sdrToHdrLutPath: string | null = null;
+      if (sdrToHdrActive) {
+        sdrToHdrLutPath = path.join(asciiTempDir, 'sdr2hdr.cube');
+        const lutText = generateSdrToHdrCubeLut(cfg.hdr.sdrToHdr, 33);
+        fs.writeFileSync(sdrToHdrLutPath, lutText, 'utf8');
+        this.appendLog(
+          'success',
+          'HDR',
+          `Generated 33×33×33 10-bit SDR → HDR 3D LUT (${cfg.hdr.sdrToHdr.curve.toUpperCase()}, ${cfg.hdr.sdrToHdr.transfer === 'hlg' ? 'HLG BT.2100' : `ST 2084 PQ ${cfg.hdr.sdrToHdr.peakNits} nits`}, skin protection ${Math.round(cfg.hdr.sdrToHdr.skinProtection * 100)}%).`
+        );
+      }
+
+      const vfChain = buildVideoFilterChain(cfg, { sdrToHdrLutPath });
+
+      // Real HDR dynamic metadata extraction (dovi_tool / hdr10plus_tool) with checkpoint reuse + atomic .tmp write
+      let extractedRpuPath: string | null = null;
+      let extractedHdr10pPath: string | null = null;
+      const isHevcSource = Boolean(
+        cfg.probe && /(hevc|h265|265)/i.test(cfg.probe.videoCodec)
+      );
+
+      if (cfg.probe && cfg.hdr.strategy === 'keep' && cfg.video.codec === 'svt_av1_tritium') {
+        if (cfg.probe.hdr.hasDolbyVision && cfg.hdr.preserveDolbyVisionRpu) {
+          const candidateRpu = path.join(asciiTempDir, 'rpu.bin');
+          if (
+            checkpoint.extractedRpuPath === candidateRpu &&
+            fs.existsSync(candidateRpu) &&
+            fs.statSync(candidateRpu).size > 0
+          ) {
+            extractedRpuPath = candidateRpu;
+            this.appendLog(
+              'info',
+              'Recovery',
+              `Reusing cached Dolby Vision RPU (${Math.round(fs.statSync(candidateRpu).size / 1024)} KB).`
+            );
+          } else {
+            const doviBin = getToolBinaryPath('dovi_tool');
+            if (fs.existsSync(doviBin) && isHevcSource) {
+              const tmpRpu = path.join(asciiTempDir, 'rpu.tmp.bin');
+              const hasCrop =
+                cfg.filters.crop.top > 0 ||
+                cfg.filters.crop.bottom > 0 ||
+                cfg.filters.crop.left > 0 ||
+                cfg.filters.crop.right > 0;
+              const doviArgs = [
+                ...(hasCrop ? ['-c'] : []),
+                '-m',
+                '2',
+                'extract-rpu',
+                '-',
+                '-o',
+                tmpRpu,
+              ];
+              try {
+                await this.runSimplePipe(
+                  job,
+                  ffmpegBin,
+                  [
+                    '-hide_banner',
+                    '-loglevel',
+                    'error',
+                    '-stats',
+                    '-i',
+                    cfg.inputPath,
+                    '-map',
+                    '0:v:0',
+                    '-c:v',
+                    'copy',
+                    '-bsf:v',
+                    'hevc_mp4toannexb',
+                    '-f',
+                    'hevc',
+                    '-',
+                  ],
+                  doviBin,
+                  doviArgs,
+                  'Extracting Dolby Vision RPU...',
+                  {
+                    taskId: 'dv-rpu',
+                    taskLabel: 'Dolby Vision RPU',
+                    durationSec: cfg.probe?.durationSec ?? 0,
+                    progressRange: [0, 3],
+                  }
+                );
+                if (job.status === 'running' && fs.existsSync(tmpRpu) && fs.statSync(tmpRpu).size > 0) {
+                  fs.renameSync(tmpRpu, candidateRpu);
+                  extractedRpuPath = candidateRpu;
+                  checkpoint.extractedRpuPath = candidateRpu;
+                  writeCheckpoint();
+                  this.appendLog(
+                    'success',
+                    'HDR',
+                    `Extracted Dolby Vision RPU (${Math.round(fs.statSync(candidateRpu).size / 1024)} KB${hasCrop ? ', cropped' : ''}).`
+                  );
+                } else {
+                  await safeRemovePath(tmpRpu, 2);
+                }
+              } catch (err) {
+                await safeRemovePath(tmpRpu, 2);
+                if (job.status !== 'running') return;
+                this.appendLog(
+                  'warn',
+                  'HDR',
+                  `Dolby Vision RPU extraction skipped: ${err instanceof Error ? err.message : String(err)}`
+                );
+              }
+            }
+          }
+        }
+
+        if (cfg.probe.hdr.hasHdr10Plus && cfg.hdr.preserveHdr10PlusJson && job.status === 'running') {
+          const candidateHdr10p = path.join(asciiTempDir, 'hdr10plus.json');
+          if (
+            checkpoint.extractedHdr10pPath === candidateHdr10p &&
+            fs.existsSync(candidateHdr10p) &&
+            fs.statSync(candidateHdr10p).size > 0
+          ) {
+            extractedHdr10pPath = candidateHdr10p;
+            this.appendLog(
+              'info',
+              'Recovery',
+              `Reusing cached HDR10+ JSON (${Math.round(fs.statSync(candidateHdr10p).size / 1024)} KB).`
+            );
+          } else {
+            const hdr10pBin = getToolBinaryPath('hdr10plus_tool');
+            if (fs.existsSync(hdr10pBin) && isHevcSource) {
+              const tmpHdr10p = path.join(asciiTempDir, 'hdr10plus.tmp.json');
+              try {
+                await this.runSimplePipe(
+                  job,
+                  ffmpegBin,
+                  [
+                    '-hide_banner',
+                    '-loglevel',
+                    'error',
+                    '-stats',
+                    '-i',
+                    cfg.inputPath,
+                    '-map',
+                    '0:v:0',
+                    '-c:v',
+                    'copy',
+                    '-bsf:v',
+                    'hevc_mp4toannexb',
+                    '-f',
+                    'hevc',
+                    '-',
+                  ],
+                  hdr10pBin,
+                  ['extract', '-', '-o', tmpHdr10p],
+                  'Extracting HDR10+ JSON metadata...',
+                  {
+                    taskId: 'hdr10p',
+                    taskLabel: 'HDR10+ JSON',
+                    durationSec: cfg.probe?.durationSec ?? 0,
+                    progressRange: [3, 5],
+                  }
+                );
+                if (
+                  job.status === 'running' &&
+                  fs.existsSync(tmpHdr10p) &&
+                  fs.statSync(tmpHdr10p).size > 0
+                ) {
+                  fs.renameSync(tmpHdr10p, candidateHdr10p);
+                  extractedHdr10pPath = candidateHdr10p;
+                  checkpoint.extractedHdr10pPath = candidateHdr10p;
+                  writeCheckpoint();
+                  this.appendLog(
+                    'success',
+                    'HDR',
+                    `Extracted HDR10+ dynamic metadata (${Math.round(fs.statSync(candidateHdr10p).size / 1024)} KB).`
+                  );
+                } else {
+                  await safeRemovePath(tmpHdr10p, 2);
+                }
+              } catch (err) {
+                await safeRemovePath(tmpHdr10p, 2);
+                if (job.status !== 'running') return;
+                this.appendLog(
+                  'warn',
+                  'HDR',
+                  `HDR10+ JSON extraction skipped: ${err instanceof Error ? err.message : String(err)}`
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (job.status !== 'running') {
+        return;
+      }
+
+      // Parallel checkpointed audio encoding before video encoding (live per-track progress + instant stream-copy final mux)
+      if (job.status === 'running' && hasTranscodedAudio) {
+        preEncodedAudioFiles = await this.encodeAudioTracksParallel(
+          job,
+          ffmpegBin,
+          cfg,
+          asciiTempDir,
+          checkpoint,
+          writeCheckpoint,
+          [5, 15]
+        );
+        if (job.status !== 'running') return;
+      }
+
+      if (job.status === 'running' && cfg.video.codec === 'svt_av1_tritium') {
+        const svtBin = getToolBinaryPath('SvtAv1EncApp');
+        const ffprobeBin = getToolBinaryPath('ffprobe');
+        const doviBin = getToolBinaryPath('dovi_tool');
+        const segCfg = cfg.video.segmentation ?? {
+          enabled: true,
+          workers: 2,
+          chunkDurationSec: 60,
+          autoResume: true,
+        };
+
+        if (fs.existsSync(svtBin)) {
+          const fps = cfg.probe?.fps || 24;
+          const fpsMultiplier = cfg.filters.deinterlace === 'yadif_bob' ? 2 : 1;
+          let segmentedCompleted = false;
+
+          if (segCfg.enabled && fs.existsSync(ffprobeBin)) {
+            const chunksDir = path.join(asciiTempDir, 'chunks');
+            fs.mkdirSync(chunksDir, { recursive: true });
+
+            // Stage 1: Load cached segment plan from checkpoint or build from ffprobe packet index
+            let segments: SegmentPlanItem[] = [];
+            let totalSourceFrames = checkpoint.totalSourceFrames ?? 0;
+
+            if (
+              segCfg.autoResume &&
+              Array.isArray(checkpoint.segments) &&
+              checkpoint.segments.length > 0 &&
+              totalSourceFrames > 0
+            ) {
+              segments = checkpoint.segments;
+              this.appendLog(
+                'info',
+                'Recovery',
+                `Reusing saved segment plan (${segments.length} keyframe-aligned chunks, ${totalSourceFrames.toLocaleString('en-US')} frames).`
+              );
+            } else {
+              if (!segCfg.autoResume) {
+                await safeRemovePath(chunksDir, 2);
+                fs.mkdirSync(chunksDir, { recursive: true });
+                checkpoint.completedChunks = [];
+              }
+              const idx = await this.probeVideoPacketIndex(job, ffprobeBin, cfg.inputPath);
+              if (job.status !== 'running') return;
+              totalSourceFrames = idx.packetPts.length;
+              if (totalSourceFrames > 0) {
+                segments = buildKeyframeSegments(
+                  idx.packetPts,
+                  idx.keyframeIndices,
+                  fps,
+                  segCfg.chunkDurationSec
+                );
+                checkpoint.totalSourceFrames = totalSourceFrames;
+                checkpoint.segments = segments;
+                writeCheckpoint();
+                this.appendLog(
+                  'info',
+                  'Segments',
+                  `Planned ${segments.length} keyframe-aligned segment(s) (~${segCfg.chunkDurationSec}s each, ${totalSourceFrames.toLocaleString('en-US')} source frames).`
+                );
+              } else {
+                this.appendLog(
+                  'warn',
+                  'Segments',
+                  'Could not index video packets with ffprobe — falling back to single continuous SVT-AV1-Tritium stream.'
+                );
+              }
+            }
+
+            if (job.status !== 'running') return;
+
+            if (segments.length > 0) {
+              // Prepare dynamic HDR metadata for per-chunk frame-exact slicing
+              let rpuTotalFrames: number | null = checkpoint.rpuFrameCount ?? null;
+              if (extractedRpuPath && fs.existsSync(doviBin) && !rpuTotalFrames) {
+                rpuTotalFrames =
+                  (await this.probeRpuFrameCount(doviBin, extractedRpuPath)) ?? totalSourceFrames;
+                checkpoint.rpuFrameCount = rpuTotalFrames;
+                writeCheckpoint();
+              }
+
+              let masterHdr10pObj: Record<string, unknown> | null = null;
+              if (extractedHdr10pPath && fs.existsSync(extractedHdr10pPath)) {
+                try {
+                  masterHdr10pObj = JSON.parse(
+                    fs.readFileSync(extractedHdr10pPath, 'utf8')
+                  ) as Record<string, unknown>;
+                } catch {
+                  masterHdr10pObj = null;
+                }
+              }
+
+              // Scan disk to verify which chunks are already safely completed
+              const completedSet = new Set<number>();
+              let completedFrames = 0;
+              for (const seg of segments) {
+                const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
+                const chunkTmp = path.join(
+                  chunksDir,
+                  `chunk_${String(seg.index).padStart(4, '0')}.tmp.ivf`
+                );
+                await safeRemovePath(chunkTmp, 2);
+                if (
+                  segCfg.autoResume &&
+                  fs.existsSync(chunkPath) &&
+                  fs.statSync(chunkPath).size > 512
+                ) {
+                  completedSet.add(seg.index);
+                  completedFrames += seg.frameCount * fpsMultiplier;
+                }
+              }
+
+              checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+              writeCheckpoint();
+
+              const pendingSegments = segments.filter((s) => !completedSet.has(s.index));
+              const totalOutputFrames = totalSourceFrames * fpsMultiplier;
+              const workerCount = Math.min(
+                8,
+                Math.max(1, Math.min(segCfg.workers || 2, Math.max(1, pendingSegments.length)))
+              );
+
+              job.chunksTotal = segments.length;
+              job.chunksDone = completedSet.size;
+              if (completedSet.size > 0) {
+                const initialFrac = completedFrames / Math.max(1, totalOutputFrames);
+                const initialPct = Math.min(
+                  94.9,
+                  Math.round((videoProgressStart + initialFrac * (95 - videoProgressStart)) * 10) / 10
+                );
+                job.progress = Math.max(job.progress, initialPct);
+                this.appendLog(
+                  'info',
+                  'Recovery',
+                  `Skipping ${completedSet.size}/${segments.length} completed segment(s); encoding remaining ${pendingSegments.length} with ${workerCount} worker(s).`
+                );
+              } else {
+                const dynFlags = [
+                  extractedRpuPath && fs.existsSync(doviBin) ? 'DV RPU per-chunk' : null,
+                  masterHdr10pObj ? 'HDR10+ per-chunk' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' + ');
+                this.appendLog(
+                  'info',
+                  'Segments',
+                  `Starting ${segments.length} segment(s) with ${workerCount} parallel SVT-AV1-Tritium worker(s)${dynFlags ? ` (${dynFlags})` : ''}.`
+                );
+              }
+              job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
+              job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${workerCount}w`;
+              this.broadcastQueue();
+
+              // Stage 2: Bounded parallel worker pool
+              const activeProgress = new Map<
+                number,
+                { framesDone: number; expectedFrames: number; fps: number }
+              >();
+              let lastBroadcastMs = 0;
+              let cursor = 0;
+              let poolError: Error | null = null;
+
+              const updateAggregateProgress = (force = false) => {
+                const now = Date.now();
+                if (!force && now - lastBroadcastMs < 600) return;
+                lastBroadcastMs = now;
+
+                let inFlightFrames = 0;
+                let combinedFps = 0;
+                const activeTasksList: ActiveTaskProgress[] = [];
+                const sortedActive = Array.from(activeProgress.entries()).sort((a, b) => a[0] - b[0]);
+                for (const [segIdx, st] of sortedActive) {
+                  inFlightFrames += st.framesDone;
+                  combinedFps += st.fps;
+                  const segPct =
+                    st.expectedFrames > 0
+                      ? Math.min(99.9, Math.round((st.framesDone / st.expectedFrames) * 1000) / 10)
+                      : 0;
+                  activeTasksList.push({
+                    id: `seg-${segIdx}`,
+                    kind: 'video',
+                    label: `Seg #${segIdx + 1}/${segments.length}`,
+                    progress: segPct,
+                    detail: st.fps > 0 ? `${st.fps.toFixed(1)} fps` : '...',
+                  });
+                }
+
+                const encodedTotal = Math.min(totalOutputFrames, completedFrames + inFlightFrames);
+                const videoFrac = totalOutputFrames > 0 ? encodedTotal / totalOutputFrames : 0;
+                const pct =
+                  totalOutputFrames > 0
+                    ? Math.min(
+                        94.9,
+                        Math.round((videoProgressStart + videoFrac * (95 - videoProgressStart)) * 10) /
+                          10
+                      )
+                    : job.progress;
+
+                job.progress = Math.max(job.progress, pct);
+                job.chunksDone = completedSet.size;
+                job.chunksTotal = segments.length;
+                job.fps = Math.round(combinedFps * 100) / 100;
+                if (fps > 0 && combinedFps > 0) {
+                  job.speed = `${(combinedFps / (fps * fpsMultiplier)).toFixed(2)}x`;
+                }
+                if (combinedFps > 0 && totalOutputFrames > encodedTotal) {
+                  job.eta = formatEta((totalOutputFrames - encodedTotal) / combinedFps);
+                }
+                job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
+                job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || workerCount}w`;
+                job.activeTasks = activeTasksList;
+                this.broadcastQueue();
+              };
+
+              const workerLoop = async () => {
+                while (job.status === 'running' && !poolError) {
+                  const idxPos = cursor++;
+                  if (idxPos >= pendingSegments.length) break;
+                  const seg = pendingSegments[idxPos];
+                  const padIdx = String(seg.index).padStart(4, '0');
+                  const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
+                  const chunkTmp = path.join(chunksDir, `chunk_${padIdx}.tmp.ivf`);
+                  const chunkRpuOut = path.join(chunksDir, `chunk_${padIdx}_rpu.bin`);
+                  const chunkHdr10pOut = path.join(chunksDir, `chunk_${padIdx}_hdr10p.json`);
+                  const expectedChunkFrames = seg.frameCount * fpsMultiplier;
+
+                  await safeRemovePath(chunkTmp, 2);
+                  activeProgress.set(seg.index, {
+                    framesDone: 0,
+                    expectedFrames: expectedChunkFrames,
+                    fps: 0,
+                  });
+                  updateAggregateProgress(true);
+
+                  try {
+                    // Per-chunk frame-exact Dolby Vision RPU slicing
+                    let chunkRpuPath: string | null = null;
+                    if (extractedRpuPath && fs.existsSync(doviBin) && rpuTotalFrames) {
+                      chunkRpuPath = await this.sliceDolbyVisionRpu(
+                        job,
+                        doviBin,
+                        extractedRpuPath,
+                        seg.startFrame,
+                        seg.endFrame,
+                        rpuTotalFrames,
+                        chunkRpuOut
+                      );
+                    }
+                    if (job.status !== 'running') break;
+
+                    // Per-chunk frame-exact HDR10+ JSON slicing
+                    let chunkHdr10pPath: string | null = null;
+                    if (masterHdr10pObj) {
+                      chunkHdr10pPath = this.sliceHdr10PlusJson(
+                        masterHdr10pObj,
+                        seg.startFrame,
+                        seg.endFrame,
+                        chunkHdr10pOut
+                      );
+                    }
+
+                    const ffArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+                    if (seg.startFrame > 0) {
+                      if (seg.seekOffsetSec > 0) {
+                        ffArgs.push('-ss', seg.seekOffsetSec.toFixed(3));
+                      }
+                      ffArgs.push('-copyts');
+                    }
+                    ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
+
+                    const chunkVf: string[] = [];
+                    if (seg.startFrame > 0) {
+                      chunkVf.push(
+                        `select='gte(t,${seg.midpointPts.toFixed(6)})'`,
+                        'setpts=PTS-STARTPTS'
+                      );
+                    }
+                    chunkVf.push(...vfChain);
+                    if (chunkVf.length > 0) {
+                      ffArgs.push('-vf', chunkVf.join(','));
+                    }
+                    ffArgs.push(
+                      '-fps_mode',
+                      'passthrough',
+                      '-frames:v',
+                      String(expectedChunkFrames),
+                      '-pix_fmt',
+                      'yuv420p10le',
+                      '-strict',
+                      '-1',
+                      '-f',
+                      'yuv4mpegpipe',
+                      '-'
+                    );
+
+                    const svtArgs = [
+                      '-i',
+                      'stdin',
+                      ...buildTritiumParamsArgs(cfg, {
+                        rpuPath: chunkRpuPath,
+                        hdr10pPath: chunkHdr10pPath,
+                        includePlaceholderPaths: false,
+                      }),
+                      '--progress',
+                      '2',
+                      '-b',
+                      chunkTmp,
+                    ];
+
+                    if (seg.index === 0 || seg.index === pendingSegments[0]?.index) {
+                      this.appendLog(
+                        'cmd',
+                        `Tritium #${seg.index + 1}`,
+                        `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
+                      );
+                    }
+
+                    await this.runTritiumChunkPipe(
+                      job,
+                      ffmpegBin,
+                      ffArgs,
+                      svtBin,
+                      svtArgs,
+                      seg.index,
+                      expectedChunkFrames,
+                      (cIdx, fDone, cFps) => {
+                        activeProgress.set(cIdx, {
+                          framesDone: fDone,
+                          expectedFrames: expectedChunkFrames,
+                          fps: cFps,
+                        });
+                        updateAggregateProgress(false);
+                      }
+                    );
+
+                    if (job.status !== 'running') {
+                      await safeRemovePath(chunkTmp, 2);
+                      break;
+                    }
+
+                    if (!fs.existsSync(chunkTmp) || fs.statSync(chunkTmp).size <= 512) {
+                      throw new Error(`Segment #${seg.index + 1} produced empty or corrupt IVF output.`);
+                    }
+                    fs.renameSync(chunkTmp, chunkPath);
+
+                    completedSet.add(seg.index);
+                    completedFrames += expectedChunkFrames;
+                    checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+                    writeCheckpoint();
+                    this.saveSessionToDisk(false);
+                    const overallDonePct = Math.min(
+                      94.9,
+                      Math.round(
+                        (videoProgressStart +
+                          (completedFrames / Math.max(1, totalOutputFrames)) *
+                            (95 - videoProgressStart)) *
+                          10
+                      ) / 10
+                    );
+                    this.appendLog(
+                      'info',
+                      'Segments',
+                      `Completed Seg #${seg.index + 1}/${segments.length} (100%) — ${completedSet.size}/${segments.length} done (overall ${overallDonePct}%).`
+                    );
+                  } catch (err) {
+                    await safeRemovePath(chunkTmp, 2);
+                    if (job.status === 'running' && !poolError) {
+                      poolError = err instanceof Error ? err : new Error(String(err));
+                      await this.killAllActiveChildren();
+                    }
+                  } finally {
+                    activeProgress.delete(seg.index);
+                    await safeRemovePath(chunkRpuOut, 2);
+                    await safeRemovePath(chunkHdr10pOut, 2);
+                    if (job.status === 'running') {
+                      updateAggregateProgress(true);
+                    }
+                  }
+                }
+              };
+
+              await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+
+              if (job.status !== 'running') return;
+              if (poolError) throw poolError;
+
+              // Stage 3: Verify all chunks, write chunks.txt, lossless concat + atomic final mux
+              const concatLines: string[] = [];
+              for (const seg of segments) {
+                const fName = getChunkFileName(seg.index);
+                const fullChunk = path.join(chunksDir, fName);
+                if (!fs.existsSync(fullChunk) || fs.statSync(fullChunk).size <= 512) {
+                  throw new Error(`Missing verified segment file: ${fName}`);
+                }
+                concatLines.push(`file 'chunks/${fName}'`);
+              }
+
+              const chunksTxtPath = path.join(asciiTempDir, 'chunks.txt');
+              fs.writeFileSync(chunksTxtPath, `${concatLines.join('\n')}\n`, 'utf8');
+
+              await safeRemovePath(finalTmpOut, 2);
+              const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(2);
+              const concatMuxArgs = [
+                '-y',
+                '-f',
+                'concat',
+                '-safe',
+                '0',
+                '-i',
+                chunksTxtPath,
+                '-i',
+                cfg.inputPath,
+                ...extraInputArgs,
+                '-map',
+                '0:v:0',
+                '-c:v',
+                'copy',
+                ...hdrContainerArgs,
+                ...this.buildAudioSubtitleChapterArgs(cfg, 1, inputIdxMap),
+                finalTmpOut,
+              ];
+              await this.spawnTrackedProcess(job, ffmpegBin, concatMuxArgs, cfg.probe?.durationSec ?? 0, {
+                stageLabel: `Stitching ${segments.length} segments & muxing...`,
+                progressRange: [95, 99],
+                taskId: 'mux',
+                taskKind: 'mux',
+                taskLabel: `${cfg.container.toUpperCase()} Stitch & Mux (${segments.length} seg)`,
+              });
+              if (job.status === 'running') {
+                await commitFinalOutput();
+              }
+              segmentedCompleted = true;
+            }
+          }
+
+          if (!segmentedCompleted && job.status === 'running') {
+            // Single continuous SVT-AV1-Tritium stream (when segmentation is OFF or packet indexing unavailable)
+            const videoIvfPath = path.join(asciiTempDir, 'video.ivf');
+            const videoIvfTmp = path.join(asciiTempDir, 'video.tmp.ivf');
+            await safeRemovePath(videoIvfTmp, 2);
+
+            const ffPipeArgs: string[] = [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              cfg.inputPath,
+              '-map',
+              '0:v:0',
+              '-an',
+              '-sn',
+              '-dn',
+            ];
+            if (vfChain.length > 0) {
+              ffPipeArgs.push('-vf', vfChain.join(','));
+            }
+            ffPipeArgs.push('-pix_fmt', 'yuv420p10le', '-strict', '-1', '-f', 'yuv4mpegpipe', '-');
+
+            const svtArgs = [
+              '-i',
+              'stdin',
+              ...buildTritiumParamsArgs(cfg, {
+                rpuPath: extractedRpuPath,
+                hdr10pPath: extractedHdr10pPath,
+                includePlaceholderPaths: false,
+              }),
+              '--progress',
+              '2',
+              '-b',
+              videoIvfTmp,
+            ];
+
+            const totalFrames = Math.round((cfg.probe?.durationSec ?? 0) * fps * fpsMultiplier);
+            await this.runTritiumPipedEncode(
+              job,
+              ffmpegBin,
+              ffPipeArgs,
+              svtBin,
+              svtArgs,
+              totalFrames,
+              fps * fpsMultiplier,
+              [videoProgressStart, 95]
+            );
+
+            if (job.status !== 'running') {
+              await safeRemovePath(videoIvfTmp, 2);
+              return;
+            }
+
+            if (fs.existsSync(videoIvfTmp) && fs.statSync(videoIvfTmp).size > 0) {
+              fs.renameSync(videoIvfTmp, videoIvfPath);
+              checkpoint.encodedVideoPath = videoIvfPath;
+              writeCheckpoint();
+            }
+
+            await muxVideoToFinalAtomically(videoIvfPath);
+          }
+        } else {
+          // Fallback to FFmpeg built-in libsvtav1 only if SvtAv1EncApp binary is not installed
+          this.appendLog(
+            'warn',
+            'Encoder',
+            'SvtAv1EncApp binary missing in ./tools/ — falling back to FFmpeg libsvtav1.'
+          );
+          await safeRemovePath(finalTmpOut, 2);
+          const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(1);
+          const args: string[] = ['-y', '-i', cfg.inputPath, ...extraInputArgs, '-map', '0:v:0'];
+          if (vfChain.length > 0) {
+            args.push('-vf', vfChain.join(','));
+          }
+          args.push(
+            '-c:v',
+            'libsvtav1',
+            '-pix_fmt',
+            'yuv420p10le',
+            '-preset',
+            String(cfg.video.tritium.preset),
+            '-crf',
+            String(cfg.video.tritium.crf),
+            ...hdrContainerArgs,
+            '-svtav1-params',
+            cfg.video.libsvtav1.extraParams,
+            ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+            finalTmpOut
+          );
+          await this.spawnTrackedProcess(job, ffmpegBin, args, cfg.probe?.durationSec ?? 0, {
+            stageLabel: 'Encoding video (FFmpeg libsvtav1)...',
+            progressRange: [videoProgressStart, 99],
+            taskId: 'video-libsvtav1',
+            taskKind: 'video',
+            taskLabel: 'Video · libsvtav1',
+          });
+          if (job.status === 'running') {
+            await commitFinalOutput();
+          }
+        }
+      } else if (job.status === 'running' && cfg.video.codec !== 'svt_av1_tritium') {
+        await safeRemovePath(finalTmpOut, 2);
+        const args: string[] = ['-y', '-i', cfg.inputPath, '-map', '0:v:0'];
+        if (vfChain.length > 0 && cfg.video.codec !== 'copy') {
+          args.push('-vf', vfChain.join(','));
+        }
+
+        if (cfg.video.codec === 'copy') {
+          args.push('-c:v', 'copy');
+        } else if (cfg.video.codec === 'libx265') {
+          const c = cfg.video.x265;
+          let x265Params = c.extraParams;
+          if (sdrToHdrActive) {
+            const s2h = cfg.hdr.sdrToHdr;
+            const isHlg = s2h.transfer === 'hlg';
+            const peak = Math.max(300, Math.round(s2h.peakNits || 1000));
+            const maxFall = Math.max(100, Math.round(s2h.maxFallNits || 400));
+            const hdrExtra = isHlg
+              ? 'repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:atc-sei=18'
+              : `hdr10=1:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${peak * 10000},1):max-cll=${peak},${maxFall}`;
+            x265Params = x265Params ? `${x265Params}:${hdrExtra}` : hdrExtra;
+          }
+          args.push(
+            '-c:v',
+            'libx265',
+            '-pix_fmt',
+            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
+            '-preset',
+            c.preset,
+            '-crf',
+            String(c.crf),
+            ...hdrContainerArgs,
+            '-x265-params',
+            x265Params
+          );
+        } else if (cfg.video.codec === 'libx264') {
+          const c = cfg.video.x264;
+          args.push(
+            '-c:v',
+            'libx264',
+            '-pix_fmt',
+            'yuv420p',
+            '-profile:v',
+            c.profile,
+            '-preset',
+            c.preset,
+            '-crf',
+            String(c.crf),
+            '-tune',
+            c.tune,
+            ...hdrContainerArgs,
+            '-x264-params',
+            c.extraParams
+          );
+        } else if (cfg.video.codec === 'libvpx_vp9') {
+          const c = cfg.video.vp9;
+          args.push(
+            '-c:v',
+            'libvpx-vp9',
+            '-pix_fmt',
+            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
+            '-b:v',
+            '0',
+            '-crf',
+            String(c.crf),
+            '-cpu-used',
+            c.preset,
+            '-row-mt',
+            '1',
+            '-tile-columns',
+            '2',
+            '-auto-alt-ref',
+            '1',
+            '-lag-in-frames',
+            '25',
+            '-aq-mode',
+            '2',
+            ...hdrContainerArgs
+          );
+        } else if (cfg.video.codec === 'prores_ks') {
+          const c = cfg.video.prores;
+          args.push(
+            '-c:v',
+            'prores_ks',
+            '-profile:v',
+            c.preset,
+            '-pix_fmt',
+            'yuv422p10le',
+            '-vendor',
+            'apl0',
+            ...hdrContainerArgs
+          );
+        } else {
+          // libsvtav1
+          const c = cfg.video.libsvtav1;
+          args.push(
+            '-c:v',
+            'libsvtav1',
+            '-pix_fmt',
+            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
+            '-preset',
+            c.preset,
+            '-crf',
+            String(c.crf),
+            ...hdrContainerArgs,
+            '-svtav1-params',
+            c.extraParams
+          );
+        }
+
+        const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(1);
+        const finalArgs = [
+          '-y',
+          '-i',
+          cfg.inputPath,
+          ...extraInputArgs,
+          ...args.slice(3),
+          ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+          finalTmpOut,
+        ];
+        await this.spawnTrackedProcess(job, ffmpegBin, finalArgs, cfg.probe?.durationSec ?? 0, {
+          stageLabel: `Encoding video (${cfg.video.codec})...`,
+          progressRange: [videoProgressStart, 99],
+          taskId: 'video-ff',
+          taskKind: 'video',
+          taskLabel: `Video · ${cfg.video.codec}`,
+        });
+        if (job.status === 'running') {
+          await commitFinalOutput();
+        }
+      }
+
+      if (job.status === 'running') {
+        job.status = 'completed';
+        job.progress = 100;
+        job.eta = '00:00';
+        job.currentStage = 'Completed';
+        job.overallStage = 'Completed';
+        job.activeTasks = [];
+        this.appendLog('success', 'Encoder', `Completed: ${job.outputPath}`);
+      }
+    } catch (err) {
+      await safeRemovePath(finalTmpOut, 2);
+      const statusNow = job.status as QueueJob['status'];
+      if (statusNow === 'paused' || statusNow === 'cancelled') {
+        job.activeTasks = [];
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      job.status = 'error';
+      job.errorMessage = msg;
+      job.currentStage = 'Error';
+      job.overallStage = 'Error';
+      job.activeTasks = [];
+      checkpoint.lastError = msg;
+      writeCheckpoint();
+      this.appendLog('error', 'Encoder', `Job failed (${job.inputName}): ${msg}`);
+    } finally {
+      const finalStatus = job.status as QueueJob['status'];
+      if (finalStatus !== 'running') {
+        job.activeTasks = [];
+      }
+      if (finalStatus === 'completed' || finalStatus === 'cancelled') {
+        await safeRemovePath(asciiTempDir, 3);
+      }
+      this.saveSessionToDisk(true);
+      this.broadcastQueue();
+    }
+  }
+
+  private spawnTrackedProcess(
+    job: QueueJob,
+    binary: string,
+    args: string[],
+    durationSec: number,
+    options?: {
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+      stageLabel?: string;
+      progressRange?: [number, number];
+      taskId?: string;
+      taskKind?: ActiveTaskKind;
+      taskLabel?: string;
+    }
+  ): Promise<void> {
+    this.appendLog('cmd', path.basename(binary), `${binary} ${args.join(' ')}`);
+    const stageLabel = options?.stageLabel || `Encoding (${path.basename(binary)})`;
+    const taskId = options?.taskId || 'ffmpeg-main';
+    const taskKind: ActiveTaskKind = options?.taskKind || 'video';
+    const taskLabel = options?.taskLabel || stageLabel;
+    job.overallStage = stageLabel;
+    job.currentStage = stageLabel;
+    job.activeTasks = [{ id: taskId, kind: taskKind, label: taskLabel, progress: 0 }];
+    const [minPct, maxPct] = options?.progressRange ?? [0, 99];
+    if (options?.progressRange && job.progress < minPct) {
+      job.progress = minPct;
+    }
+    this.broadcastQueue();
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(binary, args, {
+        shell: false,
+        windowsHide: true,
+        cwd: options?.cwd,
+        env: options?.env,
+      });
+      this.registerChild(child);
+      let lastPct = -1;
+      let lastBroadcastMs = 0;
+      let errTail = '';
+
+      const handleChunk = (chunk: Buffer) => {
+        const text = stripAnsi(chunk.toString('utf8'));
+        errTail = (errTail + text).slice(-2500);
+
+        // Parse FFmpeg progress: time=HH:MM:SS.xx fps=XX speed=X.Xx
+        const timeMatch = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        const fpsMatch = text.match(/fps=\s*(\d+(?:\.\d+)?)/);
+        const speedMatch = text.match(/speed=\s*(\d+(?:\.\d+)?x)/);
+
+        if (timeMatch && durationSec > 0) {
+          const curSec =
+            Number(timeMatch[1]) * 3600 + Number(timeMatch[2]) * 60 + Number(timeMatch[3]);
+          const frac = Math.min(1, Math.max(0, curSec / durationSec));
+          const taskPct = Math.round(frac * 1000) / 10;
+          const pct = Math.min(
+            maxPct,
+            Math.max(minPct, Math.round((minPct + frac * (maxPct - minPct)) * 10) / 10)
+          );
+          if (fpsMatch) job.fps = Number(fpsMatch[1]);
+          if (speedMatch) job.speed = speedMatch[1];
+          const spd = speedMatch ? parseFloat(speedMatch[1]) : 1;
+          if (spd > 0) {
+            const rem = Math.max(0, Math.round((durationSec - curSec) / spd));
+            job.eta = formatEta(rem);
+          }
+          const detail =
+            fpsMatch && Number(fpsMatch[1]) > 0
+              ? `${Number(fpsMatch[1]).toFixed(1)} fps`
+              : speedMatch
+                ? speedMatch[1]
+                : undefined;
+          job.activeTasks = [{ id: taskId, kind: taskKind, label: taskLabel, progress: taskPct, detail }];
+          const now = Date.now();
+          if (pct !== lastPct || now - lastBroadcastMs >= 600) {
+            lastPct = pct;
+            lastBroadcastMs = now;
+            job.progress = pct;
+            this.broadcastQueue();
+          }
+        }
+      };
+
+      child.stderr.on('data', handleChunk);
+      child.stdout.on('data', handleChunk);
+      child.on('error', (err) => {
+        this.unregisterChild(child);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        this.unregisterChild(child);
+        if (code === 0 || job.status === 'cancelled' || job.status === 'paused') resolve();
+        else reject(new Error(`Process exited with code ${code}: ${errTail.slice(-900)}`));
+      });
+    });
+  }
+
+  private broadcastQueue(): void {
+    this.saveSessionToDisk(false);
+    this.broadcast('queue', {
+      queue: this.queue,
+      isRunning: this.isRunning,
+      isPaused: this.isPaused,
+    });
+  }
+}

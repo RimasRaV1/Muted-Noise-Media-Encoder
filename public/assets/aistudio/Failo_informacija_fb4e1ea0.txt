@@ -1,0 +1,808 @@
+D:\Torrents\Blade.Runner.2099.S01.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM\Blade.Runner.2099.S01E01.2160p.AMZN.WEB-DL.DV.HDR10+[Ben The Men].mp4
+General
+Complete name                  : D:\Torrents\Blade.Runner.2099.S01.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM\Blade.Runner.2099.S01E01.2160p.AMZN.WEB-DL.DV.HDR10+[Ben The Men].mp4
+Format                         : MPEG-4
+Format profile                 : Base Media
+Codec ID                       : isom (isom/dby1/iso2/mp41)
+File size                      : 8.53 GiB
+Duration                       : 1 h 2 min
+Overall bit rate mode          : Variable
+Overall bit rate               : 19.5 Mb/s
+Frame rate                     : 23.976 FPS
+Title                          : Blade.Runner.2099.S01E01.2160p.AMZN.WEB-DL.DV.HDR10+[Ben The Men]
+Writing application            : Lavf60.3.100
+Cover                          : Yes
+Cover type                     : Cover
+
+Video
+ID                             : 1
+Format                         : HEVC
+Format/Info                    : High Efficiency Video Coding
+Format profile                 : Main 10@L5@Main
+HDR format                     : Dolby Vision, Version 1.0, Profile 8.1, dvhe.08.06, BL+RPU, no metadata compression, HDR10 compatible / SMPTE ST 2094 App 4, Version HDR10+ Profile B, HDR10+ Profile B compatible
+Codec ID                       : hev1
+Codec ID/Info                  : High Efficiency Video Coding
+Duration                       : 1 h 2 min
+Bit rate mode                  : Variable
+Bit rate                       : 18.0 Mb/s
+Maximum bit rate               : 20.0 Mb/s
+Width                          : 3 840 pixels
+Height                         : 2 160 pixels
+Display aspect ratio           : 16:9
+Frame rate mode                : Variable
+Frame rate                     : 23.976 (24000/1001) FPS
+Minimum frame rate             : 23.564 FPS
+Maximum frame rate             : 24.390 FPS
+Color space                    : YUV
+Chroma subsampling             : 4:2:0
+Bit depth                      : 10 bits
+Scan type                      : Progressive
+Bits/(Pixel*Frame)             : 0.090
+Stream size                    : 7.86 GiB (92%)
+Title                          : BEN.THE.MEN
+Language                       : English
+Color range                    : Limited
+Color primaries                : BT.2020
+Transfer characteristics       : PQ
+Matrix coefficients            : BT.2020 non-constant
+Mastering display color primar : Display P3
+Mastering display luminance    : min: 0.0001 cd/m2, max: 1000 cd/m2
+Maximum Content Light Level    : 545 cd/m2
+Maximum Frame-Average Light Le : 210 cd/m2
+Menus                          : 42
+mdhd_Duration                  : 3750913
+Codec configuration box        : hvcC+dvvC
+
+Audio #1
+ID                             : 2
+Format                         : E-AC-3 JOC
+Format/Info                    : Enhanced AC-3 with Joint Object Coding
+Commercial name                : Dolby Digital Plus with Dolby Atmos
+Codec ID                       : ec-3
+Duration                       : 1 h 2 min
+Bit rate mode                  : Constant
+Bit rate                       : 576 kb/s
+Channel(s)                     : 6 channels
+Channel layout                 : L R C LFE Ls Rs
+Sampling rate                  : 48.0 kHz
+Frame rate                     : 31.250 FPS (1536 SPF)
+Compression mode               : Lossy
+Stream size                    : 258 MiB (3%)
+Title                          : BTM DDP5.1 Atmos
+Language                       : English
+Service kind                   : Complete Main
+Default                        : Yes
+Alternate group                : 1
+Menus                          : 42
+Complexity index               : Not present / 16
+Number of dynamic objects      : 15
+Bed channel count              : 1 channel
+Bed channel configuration      : LFE
+Dialog Normalization           : -25 dB
+compr                          : -0.28 dB
+dialnorm_Average               : -25 dB
+dialnorm_Minimum               : -25 dB
+dialnorm_Maximum               : -25 dB
+
+Audio #2
+ID                             : 3
+Format                         : E-AC-3
+Format/Info                    : Enhanced AC-3
+Commercial name                : Dolby Digital Plus
+Codec ID                       : ec-3
+Duration                       : 1 h 2 min
+Bit rate mode                  : Constant
+Bit rate                       : 960 kb/s
+Channel(s)                     : 6 channels
+Channel layout                 : L R C LFE Ls Rs
+Sampling rate                  : 48.0 kHz
+Frame rate                     : 31.250 FPS (1536 SPF)
+Compression mode               : Lossy
+Stream size                    : 429 MiB (5%)
+Title                          : BTM DDP5.1
+Language                       : English
+Service kind                   : Complete Main
+Default                        : No
+Alternate group                : 1
+Menus                          : 42
+Dialog Normalization           : -31 dB
+dialnorm_Average               : -31 dB
+dialnorm_Minimum               : -31 dB
+dialnorm_Maximum               : -31 dB
+
+Text #1
+ID                             : 4
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 58 min 4 s
+Bit rate mode                  : Variable
+Bit rate                       : 49 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.9 KiB (0%)
+Title                          : BTM
+Language                       : English
+Default                        : Yes
+Forced                         : No
+Alternate group                : 3
+Count of events                : 565
+Menus                          : 42
+
+Text #2
+ID                             : 5
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 58 min 24 s
+Bit rate mode                  : Variable
+Bit rate                       : 63 b/s
+Frame rate                     : 0.428 FPS
+Stream size                    : 26.9 KiB (0%)
+Title                          : BTM SDH
+Language                       : English
+Service kind                   : Hearing Impaired
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 750
+Menus                          : 42
+
+Text #3
+ID                             : 6
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.324 FPS
+Stream size                    : 20.4 KiB (0%)
+Title                          : BTM LA
+Language                       : Spanish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 586
+Menus                          : 42
+
+Text #4
+ID                             : 7
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.324 FPS
+Stream size                    : 20.7 KiB (0%)
+Title                          : BTM ES
+Language                       : Spanish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 586
+Menus                          : 42
+
+Text #5
+ID                             : 8
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 49 b/s
+Frame rate                     : 0.326 FPS
+Stream size                    : 21.5 KiB (0%)
+Title                          : BTM CA
+Language                       : French
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 590
+Menus                          : 42
+
+Text #6
+ID                             : 9
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.322 FPS
+Stream size                    : 20.6 KiB (0%)
+Title                          : BTM FR
+Language                       : French
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 583
+Menus                          : 42
+
+Text #7
+ID                             : 10
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 48 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 21.0 KiB (0%)
+Title                          : BTM BR
+Language                       : Portuguese
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #8
+ID                             : 11
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.4 KiB (0%)
+Title                          : BTM PT
+Language                       : Portuguese
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #9
+ID                             : 12
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 75 b/s
+Frame rate                     : 0.327 FPS
+Stream size                    : 32.9 KiB (0%)
+Title                          : BTM
+Language                       : Arabic
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 592
+Menus                          : 42
+
+Text #10
+ID                             : 13
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.3 KiB (0%)
+Title                          : BTM
+Language                       : Catalan
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #11
+ID                             : 14
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 45 b/s
+Frame rate                     : 0.320 FPS
+Stream size                    : 20.0 KiB (0%)
+Title                          : BTM
+Language                       : Czech
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 579
+Menus                          : 42
+
+Text #12
+ID                             : 15
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.1 KiB (0%)
+Title                          : BTM
+Language                       : Danish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #13
+ID                             : 16
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.8 KiB (0%)
+Title                          : BTM
+Language                       : German
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 587
+Menus                          : 42
+
+Text #14
+ID                             : 17
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 73 b/s
+Frame rate                     : 0.326 FPS
+Stream size                    : 32.4 KiB (0%)
+Title                          : BTM
+Language                       : Greek
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 589
+Menus                          : 42
+
+Text #15
+ID                             : 18
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 45 b/s
+Frame rate                     : 0.326 FPS
+Stream size                    : 20.0 KiB (0%)
+Title                          : BTM
+Language                       : Basque
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 589
+Menus                          : 42
+
+Text #16
+ID                             : 19
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 45 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 19.8 KiB (0%)
+Title                          : BTM
+Language                       : Finnish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 587
+Menus                          : 42
+
+Text #17
+ID                             : 20
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 45 b/s
+Frame rate                     : 0.326 FPS
+Stream size                    : 19.9 KiB (0%)
+Title                          : BTM
+Language                       : Galician
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 589
+Menus                          : 42
+
+Text #18
+ID                             : 21
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 116 b/s
+Frame rate                     : 0.328 FPS
+Stream size                    : 51.1 KiB (0%)
+Title                          : BTM
+Language                       : Hindi
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 593
+Menus                          : 42
+
+Text #19
+ID                             : 22
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 48 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 21.1 KiB (0%)
+Title                          : BTM
+Language                       : Hungarian
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #20
+ID                             : 23
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.6 KiB (0%)
+Title                          : BTM
+Language                       : Indonesian
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #21
+ID                             : 24
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.317 FPS
+Stream size                    : 20.8 KiB (0%)
+Title                          : BTM
+Language                       : Italian
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 573
+Menus                          : 42
+
+Text #22
+ID                             : 25
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 40 b/s
+Frame rate                     : 0.289 FPS
+Stream size                    : 17.6 KiB (0%)
+Title                          : BTM
+Language                       : Japanese
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 523
+Menus                          : 42
+
+Text #23
+ID                             : 26
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 129 b/s
+Frame rate                     : 0.328 FPS
+Stream size                    : 57.0 KiB (0%)
+Title                          : BTM
+Language                       : Kannada
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 593
+Menus                          : 42
+
+Text #24
+ID                             : 27
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 57 b/s
+Frame rate                     : 0.329 FPS
+Stream size                    : 25.1 KiB (0%)
+Title                          : BTM
+Language                       : Korean
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 595
+Menus                          : 42
+
+Text #25
+ID                             : 28
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 136 b/s
+Frame rate                     : 0.328 FPS
+Stream size                    : 60.3 KiB (0%)
+Title                          : BTM
+Language                       : Malayalam
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 593
+Menus                          : 42
+
+Text #26
+ID                             : 29
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.6 KiB (0%)
+Title                          : BTM
+Language                       : Malay
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #27
+ID                             : 30
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.326 FPS
+Stream size                    : 20.3 KiB (0%)
+Title                          : BTM
+Language                       : Norwegian Bokmal
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 589
+Menus                          : 42
+
+Text #28
+ID                             : 31
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 41 b/s
+Frame rate                     : 0.314 FPS
+Stream size                    : 18.2 KiB (0%)
+Title                          : BTM
+Language                       : Dutch
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 568
+Menus                          : 42
+
+Text #29
+ID                             : 32
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 46 b/s
+Frame rate                     : 0.321 FPS
+Stream size                    : 20.3 KiB (0%)
+Title                          : BTM
+Language                       : Polish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 581
+Menus                          : 42
+
+Text #30
+ID                             : 33
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.324 FPS
+Stream size                    : 20.8 KiB (0%)
+Title                          : BTM
+Language                       : Romanian
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 586
+Menus                          : 42
+
+Text #31
+ID                             : 34
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 44 b/s
+Frame rate                     : 0.322 FPS
+Stream size                    : 19.4 KiB (0%)
+Title                          : BTM
+Language                       : Swedish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 582
+Menus                          : 42
+
+Text #32
+ID                             : 35
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 124 b/s
+Frame rate                     : 0.327 FPS
+Stream size                    : 54.9 KiB (0%)
+Title                          : BTM
+Language                       : Tamil
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 592
+Menus                          : 42
+
+Text #33
+ID                             : 36
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 124 b/s
+Frame rate                     : 0.328 FPS
+Stream size                    : 54.6 KiB (0%)
+Title                          : BTM
+Language                       : Telugu
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 593
+Menus                          : 42
+
+Text #34
+ID                             : 37
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 106 b/s
+Frame rate                     : 0.329 FPS
+Stream size                    : 46.9 KiB (0%)
+Title                          : BTM
+Language                       : Thai
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 594
+Menus                          : 42
+
+Text #35
+ID                             : 38
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 48 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 21.2 KiB (0%)
+Title                          : BTM
+Language                       : Turkish
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #36
+ID                             : 39
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 47 b/s
+Frame rate                     : 0.325 FPS
+Stream size                    : 20.8 KiB (0%)
+Title                          : BTM SIMP
+Language                       : Chinese
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 588
+Menus                          : 42
+
+Text #37
+ID                             : 40
+Format                         : Timed Text
+Muxing mode                    : sbtl
+Codec ID                       : tx3g
+Duration                       : 1 h 0 min
+Bit rate mode                  : Variable
+Bit rate                       : 45 b/s
+Frame rate                     : 0.324 FPS
+Stream size                    : 19.7 KiB (0%)
+Title                          : BTM TRAD
+Language                       : Chinese
+Default                        : No
+Forced                         : No
+Alternate group                : 3
+Count of events                : 585
+Menus                          : 42
+
+Image
+Type                           : Cover
+Format                         : JPEG
+Muxing mode                    : moov-meta-covr
+Width                          : 600 pixels
+Height                         : 900 pixels
+Color space                    : YUV
+Chroma subsampling             : 4:4:4
+Bit depth                      : 8 bits
+Compression mode               : Lossy
+Stream size                    : 110 KiB (0%)
+
+Menu #1
+ID                             : 42
+Format                         : Timed Text
+Codec ID                       : text
+Duration                       : 1 h 2 min
+Language                       : English
+Bit rate mode                  : CBR
+Menu For                       : 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40
+Duration_FirstFrame            : 540000
+Duration_LastFrame             : 1590914
+Bit rate mode                  : Constant
+
+Menu #2
+00:09:00.000                   : Chapter 1
+00:18:00.000                   : Chapter 2
+00:27:00.000                   : Chapter 3
+

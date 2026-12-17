@@ -1,0 +1,6 @@
+{
+  "name": "Muted Noise Media Encoder",
+  "description": "Modern desktop media encoding workstation for FFmpeg and SVT-AV1-Tritium with native parallel segmentation, per-chunk HDR10+/Dolby Vision support, multi-track Opus audio, subtitles, chapters, and live deinterlace & autocrop preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

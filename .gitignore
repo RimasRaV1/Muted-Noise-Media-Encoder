@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+dist-server/
+src-tauri/target/
+release-installer/
+release-portable/
+MutedNoiseMediaEncoder-*.exe
+MutedNoiseMediaEncoder-*.zip
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example

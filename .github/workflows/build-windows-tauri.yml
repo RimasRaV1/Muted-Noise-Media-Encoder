@@ -1,0 +1,100 @@
+name: Build Windows Desktop App (Tauri v2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*', '20*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate desktop icons
+        run: node scripts/generate-icon.mjs
+
+      - name: Build React frontend (dist)
+        run: npm run build
+
+      - name: Bundle standalone Node backend (dist-server/server.cjs)
+        run: npm run build:server
+
+      - name: Compile Tauri v2 Windows executable (Rust + WebView2)
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Assemble Windows Installer (Setup.exe) and Portable ZIP
+        shell: pwsh
+        run: |
+          $appVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $nodeExe = (Get-Command node).Source
+
+          # 1) Stage clean runtime payload for NSIS Installer (installs into %LOCALAPPDATA%\Muted Noise Media Encoder)
+          $instStage = "release-installer"
+          New-Item -ItemType Directory -Force -Path "$instStage/runtime" | Out-Null
+          Copy-Item "src-tauri/target/release/muted-noise-media-encoder.exe" "$instStage/Muted Noise Media Encoder.exe"
+          Copy-Item $nodeExe "$instStage/runtime/node.exe"
+          Copy-Item "dist-server/server.cjs" "$instStage/runtime/server.cjs"
+          Copy-Item -Recurse "dist" "$instStage/runtime/dist"
+
+          # Compile real Windows NSIS Installer (.exe) using preinstalled makensis
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          & $makensis "/DAPP_VERSION=$appVersion" "installer/windows.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS installer compilation failed!" }
+
+          # 2) Stage Portable ZIP package (includes portable.txt so unzipping to D:\... keeps data local if writable)
+          $portStage = "release-portable/MutedNoiseMediaEncoder"
+          New-Item -ItemType Directory -Force -Path "$portStage/runtime" | Out-Null
+          Copy-Item "$instStage/Muted Noise Media Encoder.exe" "$portStage/Muted Noise Media Encoder.exe"
+          Copy-Item -Recurse "$instStage/runtime/*" "$portStage/runtime/"
+          "Keep this file to store tools/temp/logs/session.json next to the EXE when the folder is writable." | Set-Content "$portStage/portable.txt" -Encoding UTF8
+
+          Compress-Archive -Path "$portStage/*" -DestinationPath "MutedNoiseMediaEncoder-$appVersion-Windows-Portable.zip" -Force
+
+      - name: Upload Windows Installer (.exe) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Setup-EXE
+          path: MutedNoiseMediaEncoder-*-Setup.exe
+          retention-days: 30
+
+      - name: Upload Windows Portable (.zip) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MutedNoiseMediaEncoder-Windows-Portable-ZIP
+          path: MutedNoiseMediaEncoder-*-Windows-Portable.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release (on release tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            MutedNoiseMediaEncoder-*-Setup.exe
+            MutedNoiseMediaEncoder-*-Windows-Portable.zip

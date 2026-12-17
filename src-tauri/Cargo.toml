@@ -1,0 +1,17 @@
+[package]
+name = "muted-noise-media-encoder"
+version = "2026.12.1"
+description = "Muted Noise Media Encoder — Tauri v2 Windows Desktop Shell"
+edition = "2021"
+
+[lib]
+name = "muted_noise_media_encoder_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
