@@ -1,11 +1,13 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   buildTritiumParamsArgs,
   buildVideoFilterChain,
+  computePlannedDimensions,
   isSdrToHdrActive,
 } from '../src/utils/encoderMath.ts';
 import { generateSdrToHdrCubeLut } from '../src/utils/sdrToHdr.ts';
@@ -35,6 +37,101 @@ import {
 } from './toolManager.ts';
 
 const execFileAsync = promisify(execFile);
+
+const OOM_ERROR_RE =
+  /SvtMalloc\[fatal\]|allocate memory failed|out of memory|Cannot allocate memory|ENOMEM/i;
+
+interface TritiumMemoryBudget {
+  effectiveWorkers: number;
+  svtLp: number | null;
+  svtLookaheadCap: number | null;
+  ffmpegDecodeThreads: number;
+  freeRamGb: number;
+  totalRamGb: number;
+  isUhd4k: boolean;
+}
+
+function hasCliFlag(args: string[], flag: string): boolean {
+  return args.some((a) => a === flag || a.startsWith(`${flag}=`));
+}
+
+function setOrReplaceCliFlag(args: string[], flag: string, value: string): string[] {
+  const out: string[] = [];
+  let replaced = false;
+  for (let i = 0; i < args.length; i++) {
+    const cur = args[i];
+    if (cur === flag) {
+      out.push(flag, value);
+      if (i + 1 < args.length) i++;
+      replaced = true;
+    } else if (cur.startsWith(`${flag}=`)) {
+      out.push(flag, value);
+      replaced = true;
+    } else {
+      out.push(cur);
+    }
+  }
+  if (!replaced) {
+    out.push(flag, value);
+  }
+  return out;
+}
+
+function computeTritiumMemoryBudget(
+  requestedWorkers: number,
+  outputPixels: number,
+  baseSvtArgs: string[]
+): TritiumMemoryBudget {
+  const totalCpus = Math.max(2, os.cpus().length || 4);
+  const totalRamGb = os.totalmem() / 1024 ** 3;
+  const freeRamGb = os.freemem() / 1024 ** 3;
+  const usableRamGb = IS_WIN
+    ? Math.max(1.5, freeRamGb - 1.5)
+    : Math.max(1.5, Math.max(freeRamGb - 1.5, totalRamGb * 0.5));
+
+  const isUhd4k = outputPixels >= 3_500_000;
+  const isQhd1440 = outputPixels >= 2_000_000;
+  const estRamPerWorkerGb = isUhd4k ? 3.2 : isQhd1440 ? 1.8 : 1.0;
+
+  const maxWorkersByRam = Math.max(1, Math.floor(usableRamGb / estRamPerWorkerGb));
+  const effectiveWorkers = Math.max(1, Math.min(requestedWorkers, maxWorkersByRam));
+
+  const userSetLp = hasCliFlag(baseSvtArgs, '--lp');
+  const userSetLookahead = hasCliFlag(baseSvtArgs, '--lookahead');
+
+  let svtLp: number | null = null;
+  let svtLookaheadCap: number | null = null;
+  const ramPerWorkerGb = usableRamGb / effectiveWorkers;
+
+  if (!userSetLp) {
+    const rawPerWorkerCpus = Math.max(2, Math.floor(totalCpus / effectiveWorkers));
+    if (isUhd4k) {
+      const lpCap =
+        ramPerWorkerGb < 4.5 ? 4 : ramPerWorkerGb < 7.5 ? 6 : effectiveWorkers > 1 ? 8 : 10;
+      svtLp = Math.min(rawPerWorkerCpus, lpCap);
+    } else if (effectiveWorkers > 1) {
+      svtLp = Math.min(rawPerWorkerCpus, 8);
+    } else {
+      svtLp = Math.min(rawPerWorkerCpus, 12);
+    }
+  }
+
+  if (!userSetLookahead && isUhd4k && ramPerWorkerGb < 6.0) {
+    svtLookaheadCap = ramPerWorkerGb < 3.5 ? 33 : 40;
+  }
+
+  const ffmpegDecodeThreads = Math.max(2, Math.min(4, Math.floor(totalCpus / effectiveWorkers)));
+
+  return {
+    effectiveWorkers,
+    svtLp,
+    svtLookaheadCap,
+    ffmpegDecodeThreads,
+    freeRamGb,
+    totalRamGb,
+    isUhd4k,
+  };
+}
 
 type EventBroadcast = (event: string, payload: unknown) => void;
 
@@ -1298,6 +1395,8 @@ while ($true) { Start-Sleep -Seconds 30 }
     this.broadcastQueue();
 
     let completedNaturally = true;
+    let anyJobSucceeded = false;
+    let anyJobFailed = false;
     try {
       for (const job of this.queue) {
         if (!this.isRunning) {
@@ -1312,6 +1411,9 @@ while ($true) { Start-Sleep -Seconds 30 }
         }
         if (job.status !== 'pending' && job.status !== 'paused') continue;
         await this.executeJob(job);
+        const finalStatus = job.status as QueueJob['status'];
+        if (finalStatus === 'completed') anyJobSucceeded = true;
+        else if (finalStatus === 'error') anyJobFailed = true;
         if (!this.isRunning) {
           completedNaturally = false;
           break;
@@ -1328,7 +1430,15 @@ while ($true) { Start-Sleep -Seconds 30 }
       this.saveSessionToDisk(true);
       this.broadcastQueue();
       if (completedNaturally && !this.isPaused && this.postQueueAction !== 'none') {
-        this.broadcast('power_countdown', { action: this.postQueueAction, seconds: 60 });
+        if (anyJobFailed || !anyJobSucceeded) {
+          this.appendLog(
+            'warn',
+            'Power',
+            `Skipping post-queue "${this.postQueueAction}" because ${anyJobFailed ? 'a job failed' : 'no jobs completed'}.`
+          );
+        } else {
+          this.broadcast('power_countdown', { action: this.postQueueAction, seconds: 60 });
+        }
       }
     }
   }
@@ -3077,10 +3187,41 @@ while ($true) { Start-Sleep -Seconds 30 }
 
               const pendingSegments = segments.filter((s) => !completedSet.has(s.index));
               const totalOutputFrames = totalSourceFrames * fpsMultiplier;
-              const workerCount = Math.min(
+              const requestedWorkers = Math.min(
                 8,
                 Math.max(1, Math.min(segCfg.workers || 2, Math.max(1, pendingSegments.length)))
               );
+              const plannedDims = cfg.probe
+                ? computePlannedDimensions(cfg.probe.width, cfg.probe.height, cfg.filters)
+                : null;
+              const outputPixels = plannedDims
+                ? plannedDims.outputWidth * plannedDims.outputHeight
+                : (cfg.probe?.width || 1920) * (cfg.probe?.height || 1080);
+              const baseSvtArgsPreview = buildTritiumParamsArgs(cfg, {
+                includePlaceholderPaths: false,
+              });
+              const memBudget = computeTritiumMemoryBudget(
+                requestedWorkers,
+                outputPixels,
+                baseSvtArgsPreview
+              );
+              const workerCount = memBudget.effectiveWorkers;
+              let activeWorkersCap = workerCount;
+              let oomSafeMode = false;
+
+              if (workerCount < requestedWorkers) {
+                this.appendLog(
+                  'warn',
+                  'Segments',
+                  `RAM guard: reduced parallel workers from ${requestedWorkers} to ${workerCount} (${memBudget.freeRamGb.toFixed(1)} GB free / ${memBudget.totalRamGb.toFixed(0)} GB total${memBudget.svtLp ? `, --lp ${memBudget.svtLp}` : ''}${memBudget.svtLookaheadCap ? `, --lookahead ${memBudget.svtLookaheadCap}` : ''}).`
+                );
+              } else if (memBudget.svtLp || memBudget.svtLookaheadCap) {
+                this.appendLog(
+                  'info',
+                  'Segments',
+                  `Memory-bounded Tritium config: ${workerCount} worker(s)${memBudget.svtLp ? `, --lp ${memBudget.svtLp}` : ''}${memBudget.svtLookaheadCap ? `, --lookahead ${memBudget.svtLookaheadCap}` : ''}, FFmpeg -threads ${memBudget.ffmpegDecodeThreads} (${memBudget.freeRamGb.toFixed(1)} GB RAM free).`
+                );
+              }
 
               job.chunksTotal = segments.length;
               job.chunksDone = completedSet.size;
@@ -3113,14 +3254,19 @@ while ($true) { Start-Sleep -Seconds 30 }
               job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${workerCount}w`;
               this.broadcastQueue();
 
-              // Stage 2: Bounded parallel worker pool
+              // Stage 2: Bounded parallel worker pool with automatic OOM recovery retry
               const activeProgress = new Map<
                 number,
                 { framesDone: number; expectedFrames: number; fps: number }
               >();
+              const pendingQueue: SegmentPlanItem[] = [...pendingSegments];
+              const oomRetryCount = new Map<number, number>();
+              const aliveWorkerSlots = new Set<number>(
+                Array.from({ length: workerCount }, (_, slot) => slot)
+              );
               let lastBroadcastMs = 0;
-              let cursor = 0;
               let poolError: Error | null = null;
+              let activeWorkersRunning = 0;
 
               const updateAggregateProgress = (force = false) => {
                 const now = Date.now();
@@ -3169,179 +3315,259 @@ while ($true) { Start-Sleep -Seconds 30 }
                   job.eta = formatEta((totalOutputFrames - encodedTotal) / combinedFps);
                 }
                 job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
-                job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || workerCount}w`;
+                job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || activeWorkersCap}w`;
                 job.activeTasks = activeTasksList;
                 this.broadcastQueue();
               };
 
-              const workerLoop = async () => {
-                while (job.status === 'running' && !poolError) {
-                  const idxPos = cursor++;
-                  if (idxPos >= pendingSegments.length) break;
-                  const seg = pendingSegments[idxPos];
-                  const padIdx = String(seg.index).padStart(4, '0');
-                  const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
-                  const chunkTmp = path.join(chunksDir, `chunk_${padIdx}.tmp.ivf`);
-                  const chunkRpuOut = path.join(chunksDir, `chunk_${padIdx}_rpu.bin`);
-                  const chunkHdr10pOut = path.join(chunksDir, `chunk_${padIdx}_hdr10p.json`);
-                  const expectedChunkFrames = seg.frameCount * fpsMultiplier;
+              const workerLoop = async (workerSlot: number) => {
+                try {
+                  // Stagger parallel worker startup slightly so OS memory allocations don't collide at t=0
+                  if (workerSlot > 0 && workerCount > 1) {
+                    await new Promise((r) => setTimeout(r, workerSlot * 1200));
+                  }
 
-                  await safeRemovePath(chunkTmp, 2);
-                  activeProgress.set(seg.index, {
-                    framesDone: 0,
-                    expectedFrames: expectedChunkFrames,
-                    fps: 0,
-                  });
-                  updateAggregateProgress(true);
+                  while (job.status === 'running' && !poolError) {
+                    // If OOM safe mode reduced concurrency, extra workers step aside cleanly (while keeping >=1 alive)
+                    if (workerSlot >= activeWorkersCap && aliveWorkerSlots.size > 1) break;
 
-                  try {
-                    // Per-chunk frame-exact Dolby Vision RPU slicing
-                    let chunkRpuPath: string | null = null;
-                    if (extractedRpuPath && fs.existsSync(doviBin) && rpuTotalFrames) {
-                      chunkRpuPath = await this.sliceDolbyVisionRpu(
-                        job,
-                        doviBin,
-                        extractedRpuPath,
-                        seg.startFrame,
-                        seg.endFrame,
-                        rpuTotalFrames,
-                        chunkRpuOut
-                      );
+                    // Respect activeWorkersCap (wait until sibling workers release RAM in OOM safe mode)
+                    while (
+                      activeWorkersRunning >= activeWorkersCap &&
+                      job.status === 'running' &&
+                      !poolError
+                    ) {
+                      if (workerSlot >= activeWorkersCap && aliveWorkerSlots.size > 1) break;
+                      await new Promise((r) => setTimeout(r, 400));
                     }
-                    if (job.status !== 'running') break;
-
-                    // Per-chunk frame-exact HDR10+ JSON slicing
-                    let chunkHdr10pPath: string | null = null;
-                    if (masterHdr10pObj) {
-                      chunkHdr10pPath = this.sliceHdr10PlusJson(
-                        masterHdr10pObj,
-                        seg.startFrame,
-                        seg.endFrame,
-                        chunkHdr10pOut
-                      );
-                    }
-
-                    const ffArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
-                    if (seg.startFrame > 0) {
-                      if (seg.seekOffsetSec > 0) {
-                        ffArgs.push('-ss', seg.seekOffsetSec.toFixed(3));
-                      }
-                      ffArgs.push('-copyts');
-                    }
-                    ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
-
-                    const chunkVf: string[] = [];
-                    if (seg.startFrame > 0) {
-                      chunkVf.push(
-                        `select='gte(t,${seg.midpointPts.toFixed(6)})'`,
-                        'setpts=PTS-STARTPTS'
-                      );
-                    }
-                    chunkVf.push(...vfChain);
-                    if (chunkVf.length > 0) {
-                      ffArgs.push('-vf', chunkVf.join(','));
-                    }
-                    ffArgs.push(
-                      '-fps_mode',
-                      'passthrough',
-                      '-frames:v',
-                      String(expectedChunkFrames),
-                      '-pix_fmt',
-                      'yuv420p10le',
-                      '-strict',
-                      '-1',
-                      '-f',
-                      'yuv4mpegpipe',
-                      '-'
-                    );
-
-                    const svtArgs = [
-                      '-i',
-                      'stdin',
-                      ...buildTritiumParamsArgs(cfg, {
-                        rpuPath: chunkRpuPath,
-                        hdr10pPath: chunkHdr10pPath,
-                        includePlaceholderPaths: false,
-                      }),
-                      '--progress',
-                      '2',
-                      '-b',
-                      chunkTmp,
-                    ];
-
-                    if (seg.index === 0 || seg.index === pendingSegments[0]?.index) {
-                      this.appendLog(
-                        'cmd',
-                        `Tritium #${seg.index + 1}`,
-                        `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
-                      );
-                    }
-
-                    await this.runTritiumChunkPipe(
-                      job,
-                      ffmpegBin,
-                      ffArgs,
-                      svtBin,
-                      svtArgs,
-                      seg.index,
-                      expectedChunkFrames,
-                      (cIdx, fDone, cFps) => {
-                        activeProgress.set(cIdx, {
-                          framesDone: fDone,
-                          expectedFrames: expectedChunkFrames,
-                          fps: cFps,
-                        });
-                        updateAggregateProgress(false);
-                      }
-                    );
-
-                    if (job.status !== 'running') {
-                      await safeRemovePath(chunkTmp, 2);
+                    if (
+                      (workerSlot >= activeWorkersCap && aliveWorkerSlots.size > 1) ||
+                      job.status !== 'running' ||
+                      poolError
+                    ) {
                       break;
                     }
 
-                    if (!fs.existsSync(chunkTmp) || fs.statSync(chunkTmp).size <= 512) {
-                      throw new Error(`Segment #${seg.index + 1} produced empty or corrupt IVF output.`);
-                    }
-                    fs.renameSync(chunkTmp, chunkPath);
+                    const seg = pendingQueue.shift();
+                    if (!seg) break;
 
-                    completedSet.add(seg.index);
-                    completedFrames += expectedChunkFrames;
-                    checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
-                    writeCheckpoint();
-                    this.saveSessionToDisk(false);
-                    const overallDonePct = Math.min(
-                      94.9,
-                      Math.round(
-                        (videoProgressStart +
-                          (completedFrames / Math.max(1, totalOutputFrames)) *
-                            (95 - videoProgressStart)) *
-                          10
-                      ) / 10
-                    );
-                    this.appendLog(
-                      'info',
-                      'Segments',
-                      `Completed Seg #${seg.index + 1}/${segments.length} (100%) — ${completedSet.size}/${segments.length} done (overall ${overallDonePct}%).`
-                    );
-                  } catch (err) {
+                    activeWorkersRunning++;
+                    const padIdx = String(seg.index).padStart(4, '0');
+                    const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
+                    const chunkTmp = path.join(chunksDir, `chunk_${padIdx}.tmp.ivf`);
+                    const chunkRpuOut = path.join(chunksDir, `chunk_${padIdx}_rpu.bin`);
+                    const chunkHdr10pOut = path.join(chunksDir, `chunk_${padIdx}_hdr10p.json`);
+                    const expectedChunkFrames = seg.frameCount * fpsMultiplier;
+
                     await safeRemovePath(chunkTmp, 2);
-                    if (job.status === 'running' && !poolError) {
-                      poolError = err instanceof Error ? err : new Error(String(err));
-                      await this.killAllActiveChildren();
-                    }
-                  } finally {
-                    activeProgress.delete(seg.index);
-                    await safeRemovePath(chunkRpuOut, 2);
-                    await safeRemovePath(chunkHdr10pOut, 2);
-                    if (job.status === 'running') {
-                      updateAggregateProgress(true);
+                    activeProgress.set(seg.index, {
+                      framesDone: 0,
+                      expectedFrames: expectedChunkFrames,
+                      fps: 0,
+                    });
+                    updateAggregateProgress(true);
+
+                    try {
+                      // Per-chunk frame-exact Dolby Vision RPU slicing
+                      let chunkRpuPath: string | null = null;
+                      if (extractedRpuPath && fs.existsSync(doviBin) && rpuTotalFrames) {
+                        chunkRpuPath = await this.sliceDolbyVisionRpu(
+                          job,
+                          doviBin,
+                          extractedRpuPath,
+                          seg.startFrame,
+                          seg.endFrame,
+                          rpuTotalFrames,
+                          chunkRpuOut
+                        );
+                      }
+                      if (job.status !== 'running') break;
+
+                      // Per-chunk frame-exact HDR10+ JSON slicing
+                      let chunkHdr10pPath: string | null = null;
+                      if (masterHdr10pObj) {
+                        chunkHdr10pPath = this.sliceHdr10PlusJson(
+                          masterHdr10pObj,
+                          seg.startFrame,
+                          seg.endFrame,
+                          chunkHdr10pOut
+                        );
+                      }
+
+                      const decodeThreads = oomSafeMode ? 2 : memBudget.ffmpegDecodeThreads;
+                      const ffArgs: string[] = [
+                        '-hide_banner',
+                        '-loglevel',
+                        'error',
+                        '-threads',
+                        String(decodeThreads),
+                      ];
+                      if (seg.startFrame > 0) {
+                        if (seg.seekOffsetSec > 0) {
+                          ffArgs.push('-ss', seg.seekOffsetSec.toFixed(3));
+                        }
+                        ffArgs.push('-copyts');
+                      }
+                      ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
+
+                      const chunkVf: string[] = [];
+                      if (seg.startFrame > 0) {
+                        chunkVf.push(
+                          `select='gte(t,${seg.midpointPts.toFixed(6)})'`,
+                          'setpts=PTS-STARTPTS'
+                        );
+                      }
+                      chunkVf.push(...vfChain);
+                      if (chunkVf.length > 0) {
+                        ffArgs.push('-vf', chunkVf.join(','));
+                      }
+                      ffArgs.push(
+                        '-fps_mode',
+                        'passthrough',
+                        '-frames:v',
+                        String(expectedChunkFrames),
+                        '-pix_fmt',
+                        'yuv420p10le',
+                        '-strict',
+                        '-1',
+                        '-f',
+                        'yuv4mpegpipe',
+                        '-'
+                      );
+
+                      let svtParams = buildTritiumParamsArgs(cfg, {
+                        rpuPath: chunkRpuPath,
+                        hdr10pPath: chunkHdr10pPath,
+                        includePlaceholderPaths: false,
+                      });
+                      if (oomSafeMode) {
+                        const retryNum = oomRetryCount.get(seg.index) ?? 1;
+                        svtParams = setOrReplaceCliFlag(svtParams, '--lp', retryNum >= 2 ? '2' : '3');
+                        svtParams = setOrReplaceCliFlag(
+                          svtParams,
+                          '--lookahead',
+                          retryNum >= 2 ? '24' : '33'
+                        );
+                      } else {
+                        if (memBudget.svtLp !== null) {
+                          svtParams = setOrReplaceCliFlag(svtParams, '--lp', String(memBudget.svtLp));
+                        }
+                        if (memBudget.svtLookaheadCap !== null) {
+                          svtParams = setOrReplaceCliFlag(
+                            svtParams,
+                            '--lookahead',
+                            String(memBudget.svtLookaheadCap)
+                          );
+                        }
+                      }
+
+                      const svtArgs = [
+                        '-i',
+                        'stdin',
+                        ...svtParams,
+                        '--progress',
+                        '2',
+                        '-b',
+                        chunkTmp,
+                      ];
+
+                      if (
+                        seg.index === 0 ||
+                        seg.index === pendingSegments[0]?.index ||
+                        oomRetryCount.has(seg.index)
+                      ) {
+                        this.appendLog(
+                          'cmd',
+                          `Tritium #${seg.index + 1}`,
+                          `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
+                        );
+                      }
+
+                      await this.runTritiumChunkPipe(
+                        job,
+                        ffmpegBin,
+                        ffArgs,
+                        svtBin,
+                        svtArgs,
+                        seg.index,
+                        expectedChunkFrames,
+                        (cIdx, fDone, cFps) => {
+                          activeProgress.set(cIdx, {
+                            framesDone: fDone,
+                            expectedFrames: expectedChunkFrames,
+                            fps: cFps,
+                          });
+                          updateAggregateProgress(false);
+                        }
+                      );
+
+                      if (job.status !== 'running') {
+                        await safeRemovePath(chunkTmp, 2);
+                        break;
+                      }
+
+                      if (!fs.existsSync(chunkTmp) || fs.statSync(chunkTmp).size <= 512) {
+                        throw new Error(`Segment #${seg.index + 1} produced empty or corrupt IVF output.`);
+                      }
+                      fs.renameSync(chunkTmp, chunkPath);
+
+                      completedSet.add(seg.index);
+                      completedFrames += expectedChunkFrames;
+                      checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+                      writeCheckpoint();
+                      this.saveSessionToDisk(false);
+                      const overallDonePct = Math.min(
+                        94.9,
+                        Math.round(
+                          (videoProgressStart +
+                            (completedFrames / Math.max(1, totalOutputFrames)) *
+                              (95 - videoProgressStart)) *
+                            10
+                        ) / 10
+                      );
+                      this.appendLog(
+                        'info',
+                        'Segments',
+                        `Completed Seg #${seg.index + 1}/${segments.length} (100%) — ${completedSet.size}/${segments.length} done (overall ${overallDonePct}%).`
+                      );
+                    } catch (err) {
+                      await safeRemovePath(chunkTmp, 2);
+                      const errMsg = err instanceof Error ? err.message : String(err);
+                      const prevRetries = oomRetryCount.get(seg.index) ?? 0;
+
+                      if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && prevRetries < 2) {
+                        const nextRetry = prevRetries + 1;
+                        oomRetryCount.set(seg.index, nextRetry);
+                        oomSafeMode = true;
+                        activeWorkersCap = 1;
+                        pendingQueue.unshift(seg);
+                        this.appendLog(
+                          'warn',
+                          'Segments',
+                          `Seg #${seg.index + 1} hit memory allocation limit — switching to low-RAM safe mode (1 worker, --lp ${nextRetry >= 2 ? 2 : 3}, --lookahead ${nextRetry >= 2 ? 24 : 33}) and retrying (${nextRetry}/2)...`
+                        );
+                      } else if (job.status === 'running' && !poolError) {
+                        poolError = err instanceof Error ? err : new Error(errMsg);
+                        await this.killAllActiveChildren();
+                      }
+                    } finally {
+                      activeWorkersRunning = Math.max(0, activeWorkersRunning - 1);
+                      activeProgress.delete(seg.index);
+                      await safeRemovePath(chunkRpuOut, 2);
+                      await safeRemovePath(chunkHdr10pOut, 2);
+                      if (job.status === 'running') {
+                        updateAggregateProgress(true);
+                      }
                     }
                   }
+                } finally {
+                  aliveWorkerSlots.delete(workerSlot);
                 }
               };
 
-              await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+              await Promise.all(
+                Array.from({ length: workerCount }, (_, slot) => workerLoop(slot))
+              );
 
               if (job.status !== 'running') return;
               if (poolError) throw poolError;
@@ -3418,14 +3644,36 @@ while ($true) { Start-Sleep -Seconds 30 }
             }
             ffPipeArgs.push('-pix_fmt', 'yuv420p10le', '-strict', '-1', '-f', 'yuv4mpegpipe', '-');
 
+            const singlePlannedDims = cfg.probe
+              ? computePlannedDimensions(cfg.probe.width, cfg.probe.height, cfg.filters)
+              : null;
+            const singlePixels = singlePlannedDims
+              ? singlePlannedDims.outputWidth * singlePlannedDims.outputHeight
+              : (cfg.probe?.width || 1920) * (cfg.probe?.height || 1080);
+            let singleSvtParams = buildTritiumParamsArgs(cfg, {
+              rpuPath: extractedRpuPath,
+              hdr10pPath: extractedHdr10pPath,
+              includePlaceholderPaths: false,
+            });
+            const singleBudget = computeTritiumMemoryBudget(1, singlePixels, singleSvtParams);
+            if (singleBudget.svtLp !== null) {
+              singleSvtParams = setOrReplaceCliFlag(
+                singleSvtParams,
+                '--lp',
+                String(singleBudget.svtLp)
+              );
+            }
+            if (singleBudget.svtLookaheadCap !== null) {
+              singleSvtParams = setOrReplaceCliFlag(
+                singleSvtParams,
+                '--lookahead',
+                String(singleBudget.svtLookaheadCap)
+              );
+            }
             const svtArgs = [
               '-i',
               'stdin',
-              ...buildTritiumParamsArgs(cfg, {
-                rpuPath: extractedRpuPath,
-                hdr10pPath: extractedHdr10pPath,
-                includePlaceholderPaths: false,
-              }),
+              ...singleSvtParams,
               '--progress',
               '2',
               '-b',
