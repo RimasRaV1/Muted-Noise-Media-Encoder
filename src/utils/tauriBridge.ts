@@ -79,10 +79,14 @@ export function listenTauriEvent<T = unknown>(
     let unlisten: UnlistenFn | null = null;
     void listenFn<T>(eventName, (evt) => {
       if (active) handler(evt.payload);
-    }).then((fn) => {
-      if (active) unlisten = fn;
-      else fn();
-    });
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {
+        // Ignore if event bridge rejects in restricted contexts
+      });
     return () => {
       active = false;
       if (unlisten) unlisten();

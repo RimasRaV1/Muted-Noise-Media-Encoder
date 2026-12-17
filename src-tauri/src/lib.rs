@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Url, WindowEvent};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -330,14 +330,38 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 // Intercept [X] and ask the React UI to show the 3-option close dialog
                 api.prevent_close();
                 let _ = window.show();
                 let _ = window.set_focus();
                 let _ = window.emit("app://close-requested", ());
             }
+            WindowEvent::DragDrop(drag_event) => match drag_event {
+                DragDropEvent::Enter { paths, .. } => {
+                    let str_paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    let _ = window.emit("app://file-drag-enter", str_paths);
+                }
+                DragDropEvent::Over { .. } => {
+                    let _ = window.emit("app://file-drag-over", ());
+                }
+                DragDropEvent::Drop { paths, .. } => {
+                    let str_paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    let _ = window.emit("app://file-drag-drop", str_paths);
+                }
+                DragDropEvent::Leave => {
+                    let _ = window.emit("app://file-drag-leave", ());
+                }
+                _ => {}
+            },
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("Error while building Muted Noise Media Encoder Tauri application");

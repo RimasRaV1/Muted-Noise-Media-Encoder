@@ -1416,30 +1416,57 @@ while ($true) { Start-Sleep -Seconds 30 }
     this.saveSessionToDisk(true);
   }
 
-  private buildSingleAudioEncodeArgs(a: AudioTrackConfig): string[] {
-    const args: string[] = ['-c:a:0', a.codec];
-    if (a.codec !== 'copy') {
-      if (a.channelMode === '7.1') args.push('-ac:a:0', '8');
-      else if (a.channelMode === '5.1') args.push('-ac:a:0', '6');
-      else if (a.channelMode === '2.0') args.push('-ac:a:0', '2');
-      else if (a.channelMode === '1.0') args.push('-ac:a:0', '1');
+  private buildAudioCodecArgs(a: AudioTrackConfig, outIdx: number): string[] {
+    const args: string[] = [`-c:a:${outIdx}`, a.codec];
+    if (a.codec === 'copy') return args;
 
-      if (a.codec === 'libopus') {
-        args.push('-b:a:0', `${a.bitrateKbps}k`, '-vbr:a:0', 'on', '-compression_level:a:0', '10');
-        const isMultichannel =
-          a.channelMode === '5.1' ||
-          a.channelMode === '7.1' ||
-          (a.channelMode === 'auto' && a.sourceChannels >= 6);
-        if (isMultichannel) {
-          args.push('-mapping_family:a:0', '1');
-        }
-      } else if (a.codec === 'flac') {
-        args.push('-compression_level:a:0', '8');
-      } else if (a.codec !== 'pcm_s16le') {
-        args.push('-b:a:0', `${a.bitrateKbps}k`);
+    if (a.channelMode === '7.1') args.push(`-ac:a:${outIdx}`, '8');
+    else if (a.channelMode === '5.1') args.push(`-ac:a:${outIdx}`, '6');
+    else if (a.channelMode === '2.0') args.push(`-ac:a:${outIdx}`, '2');
+    else if (a.channelMode === '1.0') args.push(`-ac:a:${outIdx}`, '1');
+
+    if (a.codec === 'libopus') {
+      // libopus with mapping_family=1 rejects non-standard layouts like 5.1(side), 5.0(side), 7.1(wide)
+      // (FFmpeg EINVAL / "Invalid channel layout 5.1(side)"). Normalize to standard Opus layouts.
+      const opusLayoutFilter =
+        a.channelMode === '7.1'
+          ? 'aformat=channel_layouts=7.1'
+          : a.channelMode === '5.1'
+            ? 'aformat=channel_layouts=5.1'
+            : a.channelMode === '2.0'
+              ? 'aformat=channel_layouts=stereo'
+              : a.channelMode === '1.0'
+                ? 'aformat=channel_layouts=mono'
+                : 'aformat=channel_layouts=7.1|6.1|5.1|5.0|quad|3.0|stereo|mono';
+
+      args.push(
+        `-filter:a:${outIdx}`,
+        opusLayoutFilter,
+        `-b:a:${outIdx}`,
+        `${a.bitrateKbps}k`,
+        `-vbr:a:${outIdx}`,
+        'on',
+        `-compression_level:a:${outIdx}`,
+        '10'
+      );
+      const isMultichannel =
+        a.channelMode === '5.1' ||
+        a.channelMode === '7.1' ||
+        (a.channelMode === 'auto' && a.sourceChannels >= 3);
+      if (isMultichannel) {
+        args.push(`-mapping_family:a:${outIdx}`, '1');
       }
+    } else if (a.codec === 'flac') {
+      args.push(`-compression_level:a:${outIdx}`, '8');
+    } else if (a.codec !== 'pcm_s16le') {
+      args.push(`-b:a:${outIdx}`, `${a.bitrateKbps}k`);
     }
+
     return args;
+  }
+
+  private buildSingleAudioEncodeArgs(a: AudioTrackConfig): string[] {
+    return this.buildAudioCodecArgs(a, 0);
   }
 
   private buildAudioSubtitleChapterArgs(
@@ -1458,35 +1485,7 @@ while ($true) { Start-Sleep -Seconds 30 }
         args.push(`-c:a:${outIdx}`, 'copy');
       } else {
         args.push('-map', `${sourceInputIndex}:${a.streamIndex}`);
-        args.push(`-c:a:${outIdx}`, a.codec);
-        if (a.codec !== 'copy') {
-          if (a.channelMode === '7.1') args.push(`-ac:a:${outIdx}`, '8');
-          else if (a.channelMode === '5.1') args.push(`-ac:a:${outIdx}`, '6');
-          else if (a.channelMode === '2.0') args.push(`-ac:a:${outIdx}`, '2');
-          else if (a.channelMode === '1.0') args.push(`-ac:a:${outIdx}`, '1');
-
-          if (a.codec === 'libopus') {
-            args.push(
-              `-b:a:${outIdx}`,
-              `${a.bitrateKbps}k`,
-              `-vbr:a:${outIdx}`,
-              'on',
-              `-compression_level:a:${outIdx}`,
-              '10'
-            );
-            const isMultichannel =
-              a.channelMode === '5.1' ||
-              a.channelMode === '7.1' ||
-              (a.channelMode === 'auto' && a.sourceChannels >= 6);
-            if (isMultichannel) {
-              args.push(`-mapping_family:a:${outIdx}`, '1');
-            }
-          } else if (a.codec === 'flac') {
-            args.push(`-compression_level:a:${outIdx}`, '8');
-          } else if (a.codec !== 'pcm_s16le') {
-            args.push(`-b:a:${outIdx}`, `${a.bitrateKbps}k`);
-          }
-        }
+        args.push(...this.buildAudioCodecArgs(a, outIdx));
       }
       args.push(`-metadata:s:a:${outIdx}`, `language=${a.language}`);
       if (a.title) args.push(`-metadata:s:a:${outIdx}`, `title=${a.title}`);

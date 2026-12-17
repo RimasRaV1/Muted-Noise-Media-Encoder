@@ -484,9 +484,23 @@ export function buildCliPreview(config: EncoderConfig): string {
               : a.channelMode === '1.0'
                 ? ' -ac 1'
                 : '';
+      const isMultichannelOpus =
+        a.channelMode === '5.1' ||
+        a.channelMode === '7.1' ||
+        (a.channelMode === 'auto' && a.sourceChannels >= 3);
+      const opusLayoutFilter =
+        a.channelMode === '7.1'
+          ? 'aformat=channel_layouts=7.1'
+          : a.channelMode === '5.1'
+            ? 'aformat=channel_layouts=5.1'
+            : a.channelMode === '2.0'
+              ? 'aformat=channel_layouts=stereo'
+              : a.channelMode === '1.0'
+                ? 'aformat=channel_layouts=mono'
+                : 'aformat=channel_layouts=7.1|6.1|5.1|5.0|quad|3.0|stereo|mono';
       const opusExtra =
         a.codec === 'libopus'
-          ? ` -b:a:${outIdx} ${a.bitrateKbps}k -vbr on -compression_level 10${a.sourceChannels >= 6 && a.channelMode === 'auto' ? ' -mapping_family 1' : ''}`
+          ? ` -filter:a:${outIdx} "${opusLayoutFilter}" -b:a:${outIdx} ${a.bitrateKbps}k -vbr on -compression_level 10${isMultichannelOpus ? ' -mapping_family 1' : ''}`
           : a.codec === 'flac'
             ? ' -compression_level 8'
             : a.codec === 'pcm_s16le'

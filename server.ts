@@ -511,6 +511,34 @@ app.post('/api/probe', async (req: Request, res: Response) => {
   }
 });
 
+// Read a local .json batch preset file dropped via native desktop drag-and-drop
+app.post('/api/read-preset-file', (req: Request, res: Response) => {
+  try {
+    const filePath = normalizeInputPath(req.body?.filePath);
+    if (!filePath) {
+      res.status(400).json({ error: 'filePath is required' });
+      return;
+    }
+    if (!/\.json$/i.test(filePath)) {
+      res.status(400).json({ error: 'Only .json preset files are supported' });
+      return;
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      res.status(400).json({ error: 'Preset path is not a regular file' });
+      return;
+    }
+    if (stat.size > 2 * 1024 * 1024) {
+      res.status(400).json({ error: 'Preset file exceeds 2 MB limit' });
+      return;
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    res.json({ ok: true, fileName: path.basename(filePath), content });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 // Live frame extraction with optional real FFmpeg deinterlace filter
 app.get('/api/frame', async (req: Request, res: Response) => {
   try {

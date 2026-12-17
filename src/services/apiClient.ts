@@ -215,3 +215,18 @@ export async function triggerLocalPowerAction(action: PostQueueAction): Promise<
     body: JSON.stringify({ action }),
   });
 }
+
+export async function readLocalPresetFile(
+  filePath: string
+): Promise<{ fileName: string; content: string }> {
+  const resp = await fetch('/api/read-preset-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath }),
+  });
+  const data = (await resp.json()) as { fileName?: string; content?: string; error?: string };
+  if (!resp.ok || typeof data.content !== 'string') {
+    throw new Error(data.error || 'Failed to read preset file');
+  }
+  return { fileName: data.fileName || 'preset.json', content: data.content };
+}

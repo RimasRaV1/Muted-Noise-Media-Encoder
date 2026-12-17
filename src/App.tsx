@@ -38,6 +38,7 @@ import {
   moveLocalQueueJob,
   pauseLocalQueue,
   probeLocalFile,
+  readLocalPresetFile,
   removeLocalQueueJob,
   runAutocropRequest,
   startLocalQueue,
@@ -797,33 +798,110 @@ export default function App() {
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [locatingDrop, setLocatingDrop] = useState(false);
   const dragDepthRef = useRef(0);
+  const lastNativeDropRef = useRef<{ sig: string; ts: number }>({ sig: '', ts: 0 });
+
+  const addDroppedSubtitle = useCallback(
+    (resolvedPath: string, displayName: string, switchToTab = true) => {
+      const ext = (displayName.split('.').pop() || 'srt').toLowerCase();
+      setConfig((prev) => ({
+        ...prev,
+        subtitleTracks: [
+          ...prev.subtitleTracks,
+          {
+            id: `ext_sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            streamIndex: -1,
+            externalPath: resolvedPath,
+            enabled: true,
+            codec: ext,
+            language: 'und',
+            languageWasUndefined: true,
+            title: displayName,
+            forced: false,
+          },
+        ],
+      }));
+      if (switchToTab) {
+        setActiveTab('subtitles');
+      }
+      appendLog('success', 'Subtitles', `Added external subtitle: ${displayName}`);
+    },
+    [appendLog]
+  );
+
+  // Handles exact OS disk paths delivered by Tauri v2 native drag-and-drop (or direct path drops)
+  const handleDroppedPaths = useCallback(
+    async (rawPaths: string[]) => {
+      const SUBTITLE_EXT_RE = /\.(srt|ass|ssa|vtt|sup)$/i;
+      const cleanedPaths = rawPaths
+        .map((p) => (typeof p === 'string' ? p.trim().replace(/^["']+|["']+$/g, '').trim() : ''))
+        .filter(Boolean);
+
+      if (cleanedPaths.length === 0) return;
+
+      const jsonPaths: string[] = [];
+      const subtitlePaths: string[] = [];
+      const mediaPaths: string[] = [];
+
+      for (const p of cleanedPaths) {
+        if (/\.json$/i.test(p)) jsonPaths.push(p);
+        else if (SUBTITLE_EXT_RE.test(p)) subtitlePaths.push(p);
+        else mediaPaths.push(p);
+      }
+
+      // 1) Batch Preset (.json) files
+      for (const presetPath of jsonPaths) {
+        const displayName = presetPath.split(/[\\/]/).pop() || 'preset.json';
+        try {
+          const { fileName, content } = await readLocalPresetFile(presetPath);
+          const parsed = parseBatchPresetJson(content, fileName);
+          if (parsed.ok) {
+            handleApplyBatchPreset(parsed.preset, fileName);
+            setProbeError(null);
+          } else {
+            setProbeError(`${t.presetInvalidFile}: ${parsed.error}`);
+            appendLog('error', 'Preset', `${fileName}: ${parsed.error}`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : t.presetInvalidFile;
+          setProbeError(`${t.presetInvalidFile}: ${msg}`);
+          appendLog('error', 'Preset', `Failed to load dropped preset ${displayName}: ${msg}`);
+        }
+      }
+
+      // 2) Subtitle files (.srt, .ass, .ssa, .vtt, .sup)
+      for (const subPath of subtitlePaths) {
+        const displayName = subPath.split(/[\\/]/).pop() || subPath;
+        addDroppedSubtitle(subPath, displayName, mediaPaths.length === 0);
+      }
+
+      // 3) Video / Audio media file
+      if (mediaPaths.length > 0) {
+        const primaryPath = mediaPaths[0];
+        setShowStartupPrompt(false);
+        if (activeTab === 'tools' || activeTab === 'log') {
+          setActiveTab('files');
+        }
+        setConfig((prev) => ({
+          ...prev,
+          inputPath: primaryPath,
+          outputPath: buildAutoOutputPath(primaryPath, prev.container, 1),
+        }));
+        await handleProbeLocalPath(primaryPath);
+      }
+    },
+    [
+      activeTab,
+      addDroppedSubtitle,
+      appendLog,
+      handleApplyBatchPreset,
+      handleProbeLocalPath,
+      t.presetInvalidFile,
+    ]
+  );
 
   const handleDroppedData = useCallback(
     async (dataTransfer: DataTransfer) => {
       const SUBTITLE_EXT_RE = /\.(srt|ass|ssa|vtt|sup)$/i;
-
-      const addDroppedSubtitle = (resolvedPath: string, displayName: string) => {
-        const ext = (displayName.split('.').pop() || 'srt').toLowerCase();
-        setConfig((prev) => ({
-          ...prev,
-          subtitleTracks: [
-            ...prev.subtitleTracks,
-            {
-              id: `ext_sub_${Date.now()}`,
-              streamIndex: -1,
-              externalPath: resolvedPath,
-              enabled: true,
-              codec: ext,
-              language: 'und',
-              languageWasUndefined: true,
-              title: displayName,
-              forced: false,
-            },
-          ],
-        }));
-        setActiveTab('subtitles');
-        appendLog('success', 'Subtitles', `Added external subtitle: ${displayName}`);
-      };
 
       // 1. Check for text/uri-list or text/plain containing a full disk path or file:/// URI
       const uriList = (dataTransfer.getData('text/uri-list') || '')
@@ -864,42 +942,32 @@ export default function App() {
         return;
       }
 
-      // Case A: Subtitle file dropped
-      if (candidateName && SUBTITLE_EXT_RE.test(candidateName)) {
-        if (directPath) {
-          addDroppedSubtitle(directPath, candidateName);
-          return;
-        }
-        if (droppedFile) {
-          setLocatingDrop(true);
-          try {
-            const hintDir = config.inputPath
-              ? config.inputPath.replace(/[\\/][^\\/]+$/, '')
-              : undefined;
-            const located = await locateLocalFile(droppedFile.name, droppedFile.size, hintDir);
-            addDroppedSubtitle(located || droppedFile.name, droppedFile.name);
-          } finally {
-            setLocatingDrop(false);
-          }
-          return;
-        }
-      }
-
-      // Case B: Video / Audio media file or disk path dropped
-      setShowStartupPrompt(false);
-      if (activeTab === 'tools' || activeTab === 'log') {
-        setActiveTab('files');
-      }
       if (directPath) {
-        setConfig((prev) => ({
-          ...prev,
-          inputPath: directPath,
-          outputPath: buildAutoOutputPath(directPath, prev.container, 1),
-        }));
-        await handleProbeLocalPath(directPath);
+        await handleDroppedPaths([directPath]);
         return;
       }
+
+      // Case A: Subtitle file dropped in standard browser mode (without direct OS path)
+      if (candidateName && SUBTITLE_EXT_RE.test(candidateName) && droppedFile) {
+        setLocatingDrop(true);
+        try {
+          const hintDir = config.inputPath
+            ? config.inputPath.replace(/[\\/][^\\/]+$/, '')
+            : undefined;
+          const located = await locateLocalFile(droppedFile.name, droppedFile.size, hintDir);
+          addDroppedSubtitle(located || droppedFile.name, droppedFile.name);
+        } finally {
+          setLocatingDrop(false);
+        }
+        return;
+      }
+
+      // Case B: Video / Audio media file dropped in standard browser mode
       if (droppedFile) {
+        setShowStartupPrompt(false);
+        if (activeTab === 'tools' || activeTab === 'log') {
+          setActiveTab('files');
+        }
         setLocatingDrop(true);
         setProbing(true);
         setProbeError(null);
@@ -932,7 +1000,9 @@ export default function App() {
     },
     [
       activeTab,
+      addDroppedSubtitle,
       config.inputPath,
+      handleDroppedPaths,
       handleProbeLocalPath,
       handleApplyBatchPreset,
       appendLog,
@@ -941,12 +1011,81 @@ export default function App() {
     ]
   );
 
-  // Global window-level drag-and-drop listeners (entire app window acts as dropzone)
+  // Native Tauri v2 OS Drag-and-Drop listeners (Windows WebView2 / macOS WKWebView / Linux WebKitGTK)
+  // Tauri intercepts OS drops natively when dragDropEnabled=true and delivers exact disk paths.
+  useEffect(() => {
+    const extractPaths = (payload: unknown): string[] => {
+      if (Array.isArray(payload)) {
+        return payload.filter((item): item is string => typeof item === 'string');
+      }
+      if (payload && typeof payload === 'object' && 'paths' in payload) {
+        const raw = (payload as { paths?: unknown }).paths;
+        if (Array.isArray(raw)) {
+          return raw.filter((item): item is string => typeof item === 'string');
+        }
+      }
+      return [];
+    };
+
+    const handleNativeDrop = (payload: unknown) => {
+      dragDepthRef.current = 0;
+      setIsDraggingOver(false);
+      const paths = extractPaths(payload);
+      if (paths.length === 0) return;
+
+      // Deduplicate when both Rust-forwarded app://file-drag-drop and built-in tauri://drag-drop fire
+      const sig = paths.join('|');
+      const now = Date.now();
+      if (
+        lastNativeDropRef.current.sig === sig &&
+        now - lastNativeDropRef.current.ts < 400
+      ) {
+        return;
+      }
+      lastNativeDropRef.current = { sig, ts: now };
+      void handleDroppedPaths(paths);
+    };
+
+    const handleNativeEnter = () => {
+      setIsDraggingOver(true);
+    };
+
+    const handleNativeLeave = () => {
+      dragDepthRef.current = 0;
+      setIsDraggingOver(false);
+    };
+
+    const unlisteners = [
+      listenTauriEvent<string[]>('app://file-drag-enter', handleNativeEnter),
+      listenTauriEvent('app://file-drag-over', handleNativeEnter),
+      listenTauriEvent<string[]>('app://file-drag-drop', handleNativeDrop),
+      listenTauriEvent('app://file-drag-leave', handleNativeLeave),
+      listenTauriEvent<{ paths?: string[] }>('tauri://drag-enter', handleNativeEnter),
+      listenTauriEvent('tauri://drag-over', handleNativeEnter),
+      listenTauriEvent<{ paths?: string[] }>('tauri://drag-drop', handleNativeDrop),
+      listenTauriEvent('tauri://drag-leave', handleNativeLeave),
+    ];
+
+    return () => {
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [handleDroppedPaths]);
+
+  // Global window-level HTML5 drag-and-drop listeners (for standard browser sessions)
   useEffect(() => {
     const hasDroppablePayload = (dt: DataTransfer | null): boolean => {
       if (!dt) return false;
       const types = Array.from(dt.types || []);
-      return types.includes('Files') || types.includes('text/uri-list');
+      if (
+        types.includes('Files') ||
+        types.includes('text/uri-list') ||
+        types.includes('application/x-moz-file')
+      ) {
+        return true;
+      }
+      return Boolean(dt.items && Array.from(dt.items).some((it) => it.kind === 'file'));
     };
 
     const onDragEnter = (e: DragEvent) => {
