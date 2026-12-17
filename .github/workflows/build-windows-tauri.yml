@@ -20,13 +20,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: swatinem/rust-cache@v2
+        continue-on-error: true
         with:
           workspaces: src-tauri
 
