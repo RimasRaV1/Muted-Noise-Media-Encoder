@@ -60,11 +60,26 @@ jobs:
           Copy-Item "dist-server/server.cjs" "$instStage/runtime/server.cjs"
           Copy-Item -Recurse "dist" "$instStage/runtime/dist"
 
-          # Compile real Windows NSIS Installer (.exe) using preinstalled makensis
+          # Ensure NSIS (makensis) is available (windows-2025 runners may not preinstall NSIS)
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-          if (-not $makensis) {
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
+          if (-not $makensis -and (Test-Path "C:\Program Files\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            Write-Host "NSIS not preinstalled — installing via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey!" }
+            $makensis = @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe",
+              (Get-Command makensis -ErrorAction SilentlyContinue).Source
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $makensis) { throw "Could not locate makensis.exe after installation!" }
+
           & $makensis "/DAPP_VERSION=$appVersion" "installer/windows.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS installer compilation failed!" }
 
