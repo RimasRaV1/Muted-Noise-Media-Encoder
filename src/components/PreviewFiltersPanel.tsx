@@ -15,6 +15,7 @@ import {
   computePlannedDimensions,
   formatDuration,
   isCropZero,
+  remapCropForOrientationChange,
 } from '../utils/encoderMath.ts';
 import { processSdrToHdrPreviewRgba } from '../utils/sdrToHdr.ts';
 
@@ -332,7 +333,7 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
     };
   }, [dims, filters.crop]);
 
-  // Compute CSS transform for live rotation + flip inside the aspect-matched box
+  // Compute CSS transform matching FFmpeg order (rotate first, then flip in post-rotation coordinates)
   const transformCss = useMemo(() => {
     const scaleX = filters.flip === 'horizontal' || filters.flip === 'both' ? -1 : 1;
     const scaleY = filters.flip === 'vertical' || filters.flip === 'both' ? -1 : 1;
@@ -344,7 +345,7 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
           : filters.rotate === '180'
             ? 180
             : 0;
-    return `rotate(${deg}deg) scale(${scaleX}, ${scaleY})`;
+    return `scale(${scaleX}, ${scaleY}) rotate(${deg}deg)`;
   }, [filters.flip, filters.rotate]);
 
   const isRotated90 = filters.rotate === '90cw' || filters.rotate === '90ccw';
@@ -442,7 +443,7 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
                   draggable={false}
                   onLoad={() => setMediaRevision((r) => r + 1)}
                   onError={() => setImgError(true)}
-                  className="object-fill transition-transform duration-150 pointer-events-none"
+                  className="shrink-0 object-fill transition-transform duration-150 pointer-events-none"
                   style={{
                     ...mediaStyle,
                     filter:
@@ -456,7 +457,7 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
                 {showSdrToHdrPreview && (
                   <canvas
                     ref={hdrCanvasRef}
-                    className={`pointer-events-none absolute object-fill transition-transform duration-150 ${
+                    className={`shrink-0 pointer-events-none absolute object-fill transition-transform duration-150 ${
                       hdrCanvasReady ? 'opacity-100' : 'opacity-0'
                     }`}
                     style={mediaStyle}
@@ -779,12 +780,29 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
               id="flt-flip"
               className="mn-input mn-select"
               value={filters.flip}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nextFlip = e.target.value as FlipMode;
                 onFiltersChange({
                   ...filters,
-                  flip: e.target.value as FlipMode,
-                })
-              }
+                  flip: nextFlip,
+                  crop: remapCropForOrientationChange(
+                    filters.crop,
+                    filters.rotate,
+                    filters.flip,
+                    filters.rotate,
+                    nextFlip
+                  ),
+                  previousCropBeforeAutocrop: filters.previousCropBeforeAutocrop
+                    ? remapCropForOrientationChange(
+                        filters.previousCropBeforeAutocrop,
+                        filters.rotate,
+                        filters.flip,
+                        filters.rotate,
+                        nextFlip
+                      )
+                    : null,
+                });
+              }}
             >
               <option value="none">{t.flipNone}</option>
               <option value="horizontal">{t.flipH}</option>
@@ -801,12 +819,29 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
               id="flt-rotate"
               className="mn-input mn-select"
               value={filters.rotate}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nextRotate = e.target.value as RotateMode;
                 onFiltersChange({
                   ...filters,
-                  rotate: e.target.value as RotateMode,
-                })
-              }
+                  rotate: nextRotate,
+                  crop: remapCropForOrientationChange(
+                    filters.crop,
+                    filters.rotate,
+                    filters.flip,
+                    nextRotate,
+                    filters.flip
+                  ),
+                  previousCropBeforeAutocrop: filters.previousCropBeforeAutocrop
+                    ? remapCropForOrientationChange(
+                        filters.previousCropBeforeAutocrop,
+                        filters.rotate,
+                        filters.flip,
+                        nextRotate,
+                        filters.flip
+                      )
+                    : null,
+                });
+              }}
             >
               <option value="none">{t.rotateNone}</option>
               <option value="90cw">{t.rotate90cw}</option>

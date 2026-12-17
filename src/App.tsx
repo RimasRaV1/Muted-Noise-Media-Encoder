@@ -69,6 +69,7 @@ import {
   saveSavedBatchPresets,
   summarizeBatchPreset,
 } from './utils/batchPreset.ts';
+import { transformCropFromSource } from './utils/encoderMath.ts';
 import {
   isTauriRuntime,
   listenTauriEvent,
@@ -540,24 +541,38 @@ export default function App() {
     setAutocropLoading(true);
     setProbeError(null);
     try {
-      const detected = await runAutocropRequest(config.probe);
-      const changed =
-        detected.top !== config.filters.crop.top ||
-        detected.bottom !== config.filters.crop.bottom ||
-        detected.left !== config.filters.crop.left ||
-        detected.right !== config.filters.crop.right;
+      const detectedSource = await runAutocropRequest(config.probe);
+      const detected = transformCropFromSource(
+        detectedSource,
+        config.filters.rotate,
+        config.filters.flip
+      );
       const hasBars =
         detected.top > 0 || detected.bottom > 0 || detected.left > 0 || detected.right > 0;
 
-      setConfig((prev) => ({
-        ...prev,
-        filters: {
-          ...prev.filters,
-          previousCropBeforeAutocrop: changed ? { ...prev.filters.crop } : prev.filters.previousCropBeforeAutocrop,
-          crop: detected,
-          autocropApplied: changed && hasBars,
-        },
-      }));
+      setConfig((prev) => {
+        const mapped = transformCropFromSource(
+          detectedSource,
+          prev.filters.rotate,
+          prev.filters.flip
+        );
+        const changed =
+          mapped.top !== prev.filters.crop.top ||
+          mapped.bottom !== prev.filters.crop.bottom ||
+          mapped.left !== prev.filters.crop.left ||
+          mapped.right !== prev.filters.crop.right;
+        return {
+          ...prev,
+          filters: {
+            ...prev.filters,
+            previousCropBeforeAutocrop: changed
+              ? { ...prev.filters.crop }
+              : prev.filters.previousCropBeforeAutocrop,
+            crop: mapped,
+            autocropApplied: changed && hasBars,
+          },
+        };
+      });
       if (hasBars) {
         appendLog(
           'success',
@@ -574,7 +589,13 @@ export default function App() {
     } finally {
       setAutocropLoading(false);
     }
-  }, [config.probe, config.filters.crop, appendLog, t.autocropNoBars]);
+  }, [
+    config.probe,
+    config.filters.rotate,
+    config.filters.flip,
+    appendLog,
+    t.autocropNoBars,
+  ]);
 
   const handleUndoAutocrop = useCallback(() => {
     setConfig((prev) => {
@@ -1120,8 +1141,8 @@ export default function App() {
       )}
 
       {/* Main Scrollable Workspace: Active Tab Panel + Persistent Preview & Filters */}
-      <main className="flex-1 overflow-y-auto px-4 py-3.5 flex flex-col gap-4 max-w-[1600px] w-full mx-auto">
-        <div className="min-h-[160px]">
+      <main className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 flex flex-col gap-4 max-w-[1600px] w-full mx-auto">
+        <div className="shrink-0 min-h-[160px]">
           {activeTab === 'files' && (
             <FilesTab
               config={config}
@@ -1230,7 +1251,7 @@ export default function App() {
         </div>
 
         {/* Always-Visible Video Preview & Filters Block (FastFlix + Flet Screenshot Layout) */}
-        <div className="pt-1 border-t border-[#232833]">
+        <div className="shrink-0 pt-2 border-t border-[#232833]">
           <PreviewFiltersPanel
             probe={config.probe}
             hdr={config.hdr}

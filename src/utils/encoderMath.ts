@@ -1,4 +1,10 @@
-import type { CropValues, EncoderConfig, FilterConfig } from '../types/encoder.ts';
+import type {
+  CropValues,
+  EncoderConfig,
+  FilterConfig,
+  FlipMode,
+  RotateMode,
+} from '../types/encoder.ts';
 
 export interface PlannedDimensions {
   rotatedWidth: number;
@@ -13,6 +19,121 @@ export interface PlannedDimensions {
 function makeEven(n: number): number {
   const rounded = Math.max(2, Math.round(n));
   return rounded % 2 === 0 ? rounded : rounded - 1;
+}
+
+/** Maps crop edges from raw unrotated/unflipped source space into post-rotation & flip display space (matching FFmpeg: rotate -> flip -> crop). */
+export function transformCropFromSource(
+  crop: CropValues,
+  rotate: RotateMode,
+  flip: FlipMode
+): CropValues {
+  let { top, bottom, left, right } = crop;
+
+  if (rotate === '90cw') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = l;
+    right = t;
+    bottom = r;
+    left = b;
+  } else if (rotate === '90ccw') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = r;
+    left = t;
+    bottom = l;
+    right = b;
+  } else if (rotate === '180') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = b;
+    bottom = t;
+    left = r;
+    right = l;
+  }
+
+  if (flip === 'horizontal' || flip === 'both') {
+    const l = left;
+    left = right;
+    right = l;
+  }
+  if (flip === 'vertical' || flip === 'both') {
+    const t = top;
+    top = bottom;
+    bottom = t;
+  }
+
+  return { top, bottom, left, right };
+}
+
+/** Inverse of transformCropFromSource: maps post-rotation/flip display crop back into raw source coordinates. */
+export function untransformCropToSource(
+  crop: CropValues,
+  rotate: RotateMode,
+  flip: FlipMode
+): CropValues {
+  let { top, bottom, left, right } = crop;
+
+  if (flip === 'horizontal' || flip === 'both') {
+    const l = left;
+    left = right;
+    right = l;
+  }
+  if (flip === 'vertical' || flip === 'both') {
+    const t = top;
+    top = bottom;
+    bottom = t;
+  }
+
+  if (rotate === '90cw') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = r;
+    left = t;
+    bottom = l;
+    right = b;
+  } else if (rotate === '90ccw') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = l;
+    right = t;
+    bottom = r;
+    left = b;
+  } else if (rotate === '180') {
+    const t = top;
+    const b = bottom;
+    const l = left;
+    const r = right;
+    top = b;
+    bottom = t;
+    left = r;
+    right = l;
+  }
+
+  return { top, bottom, left, right };
+}
+
+/** Remaps an existing display-space crop when Rotate or Flip changes so crop stays locked to the exact same video pixels. */
+export function remapCropForOrientationChange(
+  crop: CropValues,
+  prevRotate: RotateMode,
+  prevFlip: FlipMode,
+  nextRotate: RotateMode,
+  nextFlip: FlipMode
+): CropValues {
+  if (prevRotate === nextRotate && prevFlip === nextFlip) return crop;
+  const sourceCrop = untransformCropToSource(crop, prevRotate, prevFlip);
+  return transformCropFromSource(sourceCrop, nextRotate, nextFlip);
 }
 
 /**
@@ -151,13 +272,17 @@ export function buildVideoFilterChain(
   else if (filters.flip === 'vertical') vf.push('vflip');
   else if (filters.flip === 'both') vf.push('hflip,vflip');
 
-  // 3. Crop (in post-rotation coordinates!)
+  // 3. Crop (in post-rotation/flip coordinates, safely clamped to rotated bounds)
   const dims = probe
     ? computePlannedDimensions(probe.width, probe.height, filters)
     : null;
   const { top, bottom, left, right } = filters.crop;
   if (dims && (top > 0 || bottom > 0 || left > 0 || right > 0)) {
-    vf.push(`crop=${dims.croppedWidth}:${dims.croppedHeight}:${left}:${top}`);
+    const maxCropX = Math.max(0, dims.rotatedWidth - 16);
+    const maxCropY = Math.max(0, dims.rotatedHeight - 16);
+    const clampedLeft = Math.min(Math.max(0, left), maxCropX);
+    const clampedTop = Math.min(Math.max(0, top), maxCropY);
+    vf.push(`crop=${dims.croppedWidth}:${dims.croppedHeight}:${clampedLeft}:${clampedTop}`);
   }
 
   // 4. Resize
