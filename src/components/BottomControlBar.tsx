@@ -29,6 +29,7 @@ interface BottomControlBarProps {
   onPowerChange: (next: PowerConfig) => void;
   onCancelCountdown: () => void;
   onExecuteCountdownNow: () => void;
+  onRedoActiveVideo?: (job: QueueJob) => void;
 }
 
 function taskBarColor(kind: ActiveTaskKind): string {
@@ -78,6 +79,7 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
   onPowerChange,
   onCancelCountdown,
   onExecuteCountdownNow,
+  onRedoActiveVideo,
 }) => {
   const progressPct = activeJob ? Math.min(100, Math.max(0, activeJob.progress)) : 0;
   const activeTasks: ActiveTaskProgress[] = activeJob?.activeTasks?.length
@@ -162,7 +164,7 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
           </button>
         </div>
 
-        {/* Center: StaxRip-style 2-Tier Live Progress Area */}
+        {/* Center: 2-Tier Live Progress Area */}
         <div className="flex-1 min-w-[280px] flex flex-col gap-1.5">
           {activeJob ? (
             <>
@@ -255,6 +257,20 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
                             <AlertTriangle className="w-3 h-3 shrink-0" />
                           )}
                           {t.estSizePrefix} {formatFileSize(activeJob.estimatedSizeBytes)}
+                          {onRedoActiveVideo &&
+                            (activeJob.oversizedState === 'oversized' ||
+                              activeJob.oversizedState === 'warning') &&
+                            activeJob.config.video.codec !== 'none' &&
+                            activeJob.config.probe?.hasVideo !== false && (
+                              <button
+                                type="button"
+                                onClick={() => onRedoActiveVideo(activeJob)}
+                                title={t.redoVideoTitle}
+                                className="ml-1 px-1.5 py-0.2 rounded bg-[#2A1F14] border border-[#6B4A1E] text-[#FBBF24] hover:bg-[#38291A] font-sans text-[10px] font-medium cursor-pointer"
+                              >
+                                {t.redoVideoBtn}
+                              </button>
+                            )}
                         </span>
                       )}
                   </span>

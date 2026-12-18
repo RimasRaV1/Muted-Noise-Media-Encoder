@@ -635,7 +635,7 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                   onChange={(e) => updateTritium({ tune: Number(e.target.value) })}
                 >
                   <option value={0}>0 · VQ (Visual)</option>
-                  <option value={1}>1 · PSNR (StaxRip)</option>
+                  <option value={1}>1 · PSNR</option>
                   <option value={2}>2 · SSIM</option>
                   <option value={3}>3 · Subjective SSIM</option>
                   <option value={6}>6 · Film Grain (Tritium)</option>
@@ -643,7 +643,7 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
               </div>
             </div>
 
-            {/* StaxRip / Core SVT-AV1 row: Lookahead, Fast Decode, Keyint, Film Grain */}
+            {/* Core SVT-AV1 row: Lookahead, Fast Decode, Keyint, Film Grain */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="mn-field">
                 <label className="mn-field-label mn-field-label-surface">{t.lookaheadLabel}</label>

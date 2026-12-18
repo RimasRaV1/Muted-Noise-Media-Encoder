@@ -23,6 +23,8 @@ import type {
   CropValues,
   DeinterlaceMode,
   EncoderConfig,
+  FilterConfig,
+  HdrConfig,
   HdrFormat,
   LogEntry,
   LogLevel,
@@ -31,6 +33,7 @@ import type {
   PostQueueAction,
   QueueJob,
   TritiumTemplate,
+  VideoConfig,
 } from '../src/types/encoder.ts';
 import {
   ensurePortableDirs,
@@ -459,6 +462,7 @@ export class EncoderEngine {
   private activeChildren = new Set<ChildProcess>();
   private activeJobId: string | null = null;
   private keepAwakeProc: ChildProcess | null = null;
+  private queueLoopPromise: Promise<void> | null = null;
   private broadcast: EventBroadcast;
   private lastSessionSaveMs = 0;
 
@@ -589,6 +593,20 @@ export class EncoderEngine {
                 (cp?.extractedHdr10pPath && fs.existsSync(cp.extractedHdr10pPath))
               ) {
                 nextJob.currentStage = 'Recovered · HDR metadata ready';
+              }
+            }
+            if (cp) {
+              const verifiedAudio = cp.encodedAudioPaths
+                ? Object.values(cp.encodedAudioPaths).filter(
+                    (p) => typeof p === 'string' && fs.existsSync(p) && fs.statSync(p).size > 512
+                  ).length
+                : 0;
+              if (verifiedAudio > 0) nextJob.cachedAudioCount = verifiedAudio;
+              if (cp.extractedRpuPath && fs.existsSync(cp.extractedRpuPath)) {
+                nextJob.hasCachedRpu = true;
+              }
+              if (cp.extractedHdr10pPath && fs.existsSync(cp.extractedHdr10pPath)) {
+                nextJob.hasCachedHdr10p = true;
               }
             }
           }
@@ -1206,10 +1224,10 @@ export class EncoderEngine {
     return result;
   }
 
-  public addJob(config: EncoderConfig): QueueJob {
-    const outputPath = config.inputPath
-      ? this.resolveNonOverwritingOutputPath(config.inputPath, config.container)
-      : config.outputPath;
+  private buildJobSummaryAndTarget(config: EncoderConfig): {
+    summary: string;
+    targetSizeBytes?: number;
+  } {
     const isAudioOnly = config.video.codec === 'none' || config.probe?.hasVideo === false;
     const firstAudio = config.audioTracks.find((a) => a.enabled);
     const audioCodecText = firstAudio
@@ -1228,13 +1246,24 @@ export class EncoderEngine {
         : isTargetSize
           ? `${config.video.codec} (${vbrTag})`
           : config.video.codec;
+    return {
+      summary: `${codecSummary} · ${config.container.toUpperCase()}`,
+      targetSizeBytes: targetBudget?.targetBytes,
+    };
+  }
+
+  public addJob(config: EncoderConfig): QueueJob {
+    const outputPath = config.inputPath
+      ? this.resolveNonOverwritingOutputPath(config.inputPath, config.container)
+      : config.outputPath;
+    const { summary, targetSizeBytes } = this.buildJobSummaryAndTarget(config);
     const job: QueueJob = {
       id: `job_${crypto.randomBytes(4).toString('hex')}`,
       enabled: true,
       createdAt: new Date().toISOString(),
       inputName: config.probe?.fileName || path.basename(config.inputPath || 'Untitled'),
       outputPath,
-      summary: `${codecSummary} · ${config.container.toUpperCase()}`,
+      summary,
       config: { ...config, outputPath },
       status: 'pending',
       progress: 0,
@@ -1242,9 +1271,237 @@ export class EncoderEngine {
       speed: '0.0x',
       eta: '--:--',
       currentStage: 'Queued',
-      targetSizeBytes: targetBudget?.targetBytes,
+      targetSizeBytes,
     };
     this.queue.push(job);
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+    return job;
+  }
+
+  public async redoVideoOnly(
+    id: string,
+    patch?: {
+      video?: VideoConfig;
+      hdr?: HdrConfig;
+      filters?: FilterConfig;
+    }
+  ): Promise<QueueJob | null> {
+    const job = this.queue.find((j) => j.id === id);
+    if (!job) return null;
+    if (job.config.video.codec === 'none' || job.config.probe?.hasVideo === false) {
+      return null;
+    }
+
+    // If this job is currently running, safely stop active video workers without deleting temp/audio
+    if (job.status === 'running' || this.activeJobId === job.id) {
+      this.isRunning = false;
+      this.isPaused = true;
+      job.status = 'paused';
+      await this.killAllActiveChildren();
+      if (this.queueLoopPromise) {
+        await Promise.race([
+          this.queueLoopPromise.catch(() => {}),
+          new Promise<void>((r) => setTimeout(r, 4000)),
+        ]);
+      }
+      this.disableKeepAwake();
+    }
+
+    const prevCrop = job.config.filters.crop;
+    const prevChunkDuration = job.config.video.segmentation?.chunkDurationSec;
+    const prevDeinterlace = job.config.filters.deinterlace;
+
+    const nextConfig: EncoderConfig = {
+      ...job.config,
+      video: patch?.video ? { ...patch.video } : job.config.video,
+      hdr: patch?.hdr ? { ...patch.hdr } : job.config.hdr,
+      filters: patch?.filters ? { ...patch.filters } : job.config.filters,
+    };
+
+    const cropChanged =
+      nextConfig.filters.crop.top !== prevCrop.top ||
+      nextConfig.filters.crop.bottom !== prevCrop.bottom ||
+      nextConfig.filters.crop.left !== prevCrop.left ||
+      nextConfig.filters.crop.right !== prevCrop.right;
+    const segmentationChanged =
+      nextConfig.video.segmentation?.chunkDurationSec !== prevChunkDuration ||
+      nextConfig.filters.deinterlace !== prevDeinterlace;
+
+    job.config = nextConfig;
+    const { summary, targetSizeBytes } = this.buildJobSummaryAndTarget(nextConfig);
+    job.summary = summary;
+    job.targetSizeBytes = targetSizeBytes;
+
+    // Clean ONLY video artifacts inside ./temp/<jobId>/ while preserving audio/, rpu.bin, hdr10plus.json & segment plan
+    const jobTempDir = getJobTempDir(job.id);
+    await safeRemovePath(buildTempOutputPath(job.outputPath), 2);
+
+    let verifiedAudioPaths: Record<number, string> = {};
+    let keptRpuPath: string | null = null;
+    let keptRpuFrames: number | null = null;
+    let keptHdr10pPath: string | null = null;
+    let keptSegments: SegmentPlanItem[] | null = null;
+    let keptTotalFrames: number | null = null;
+
+    if (isPathInsideDir(jobTempDir, TEMP_DIR) && fs.existsSync(jobTempDir)) {
+      const cpPath = path.join(jobTempDir, 'checkpoint.json');
+      let savedCp: Partial<JobCheckpoint> | null = null;
+      if (fs.existsSync(cpPath)) {
+        try {
+          savedCp = JSON.parse(fs.readFileSync(cpPath, 'utf8')) as Partial<JobCheckpoint>;
+        } catch {
+          savedCp = null;
+        }
+      }
+
+      // Preserve verified pre-encoded audio tracks
+      if (savedCp?.encodedAudioPaths) {
+        for (const [k, filePath] of Object.entries(savedCp.encodedAudioPaths)) {
+          const idx = Number(k);
+          if (
+            Number.isFinite(idx) &&
+            typeof filePath === 'string' &&
+            isPathInsideDir(filePath, jobTempDir) &&
+            fs.existsSync(filePath) &&
+            fs.statSync(filePath).size > 512
+          ) {
+            verifiedAudioPaths[idx] = filePath;
+          }
+        }
+      }
+      // Also scan audio/ dir in case tracks finished right before an abrupt stop
+      const audioDir = path.join(jobTempDir, 'audio');
+      if (fs.existsSync(audioDir)) {
+        try {
+          for (const f of fs.readdirSync(audioDir)) {
+            const m = f.match(/^audio_(\d+)\.mka$/);
+            if (!m) continue;
+            const idx = Number(m[1]);
+            const full = path.join(audioDir, f);
+            if (fs.statSync(full).size > 512) {
+              verifiedAudioPaths[idx] = full;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Preserve Dolby Vision RPU (unless crop changed) and HDR10+ JSON
+      const candidateRpu = savedCp?.extractedRpuPath || path.join(jobTempDir, 'rpu.bin');
+      if (
+        !cropChanged &&
+        nextConfig.hdr.strategy === 'keep' &&
+        isPathInsideDir(candidateRpu, jobTempDir) &&
+        fs.existsSync(candidateRpu) &&
+        fs.statSync(candidateRpu).size > 0
+      ) {
+        keptRpuPath = candidateRpu;
+        keptRpuFrames = savedCp?.rpuFrameCount ?? null;
+      } else if (cropChanged) {
+        await safeRemovePath(path.join(jobTempDir, 'rpu.bin'), 2);
+      }
+
+      const candidateHdr10p = savedCp?.extractedHdr10pPath || path.join(jobTempDir, 'hdr10plus.json');
+      if (
+        nextConfig.hdr.strategy === 'keep' &&
+        isPathInsideDir(candidateHdr10p, jobTempDir) &&
+        fs.existsSync(candidateHdr10p) &&
+        fs.statSync(candidateHdr10p).size > 0
+      ) {
+        keptHdr10pPath = candidateHdr10p;
+      }
+
+      // Preserve ffprobe keyframe segment plan if chunkDurationSec & deinterlace didn't change
+      if (
+        !segmentationChanged &&
+        Array.isArray(savedCp?.segments) &&
+        savedCp.segments.length > 0 &&
+        savedCp.totalSourceFrames &&
+        savedCp.totalSourceFrames > 0
+      ) {
+        keptSegments = savedCp.segments;
+        keptTotalFrames = savedCp.totalSourceFrames;
+      }
+
+      // Delete ONLY video chunks, single-stream video outputs, 2-pass stats, concat lists, and LUTs
+      await safeRemovePath(path.join(jobTempDir, 'chunks'), 3);
+      try {
+        for (const entry of fs.readdirSync(jobTempDir)) {
+          if (
+            entry === 'audio' ||
+            entry === 'checkpoint.json' ||
+            (keptRpuPath && entry === path.basename(keptRpuPath)) ||
+            (keptHdr10pPath && entry === path.basename(keptHdr10pPath))
+          ) {
+            continue;
+          }
+          await safeRemovePath(path.join(jobTempDir, entry), 2);
+        }
+      } catch {
+        // ignore
+      }
+
+      // Write updated checkpoint with new configSignature so executeJob keeps audio & HDR metadata
+      const updatedCp: JobCheckpoint = {
+        jobId: job.id,
+        configSignature: computeJobSignature(nextConfig),
+        extractedRpuPath: keptRpuPath,
+        rpuFrameCount: keptRpuFrames,
+        extractedHdr10pPath: keptHdr10pPath,
+        encodedAudioPaths: verifiedAudioPaths,
+        totalSourceFrames: keptTotalFrames,
+        segments: keptSegments,
+        completedChunks: [],
+        encodedVideoPath: null,
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(cpPath, updatedCp);
+    }
+
+    const keptAudioCount = Object.keys(verifiedAudioPaths).length;
+    job.cachedAudioCount = keptAudioCount > 0 ? keptAudioCount : undefined;
+    job.hasCachedRpu = Boolean(keptRpuPath) || undefined;
+    job.hasCachedHdr10p = Boolean(keptHdr10pPath) || undefined;
+
+    job.enabled = true;
+    job.status = 'paused';
+    job.progress = keptAudioCount > 0 ? 15 : 0;
+    job.fps = 0;
+    job.speed = '0.0x';
+    job.eta = '--:--';
+    job.chunksDone = 0;
+    job.chunksTotal = keptSegments ? keptSegments.length : undefined;
+    job.estimatedSizeBytes = undefined;
+    job.currentEncodedBytes = undefined;
+    job.avgBitrateKbps = undefined;
+    job.oversizedState = undefined;
+    job.oversizedReason = undefined;
+    job.oversizedActionTriggered = undefined;
+    job.errorMessage = undefined;
+    job.activeTasks = [];
+    job.currentStage =
+      keptAudioCount > 0
+        ? `Redo Video · keeping ${keptAudioCount} audio track${keptAudioCount > 1 ? 's' : ''}`
+        : 'Redo Video · ready';
+    job.overallStage = job.currentStage;
+    this.isPaused = true;
+
+    const keptDetails: string[] = [];
+    if (keptAudioCount > 0) keptDetails.push(`${keptAudioCount} encoded audio track(s)`);
+    if (keptRpuPath) keptDetails.push('Dolby Vision RPU');
+    if (keptHdr10pPath) keptDetails.push('HDR10+ JSON');
+    if (keptSegments) keptDetails.push(`${keptSegments.length}-chunk keyframe index`);
+    this.appendLog(
+      'success',
+      'Redo Video',
+      `Reset video encode for "${job.inputName}" (${job.summary})${
+        keptDetails.length > 0 ? ` — keeping ${keptDetails.join(', ')}` : ''
+      }.`
+    );
+
     this.saveSessionToDisk(true);
     this.broadcastQueue();
     return job;
@@ -1498,75 +1755,82 @@ while ($true) { Start-Sleep -Seconds 30 }
     }
   }
 
-  public async startQueue(): Promise<void> {
-    if (this.isRunning) return;
-    this.isRunning = true;
-    this.isPaused = false;
-    if (this.preventSleep) this.enableKeepAwake();
-    this.saveSessionToDisk(true);
-    this.broadcastQueue();
-
-    // If there are no pending/paused jobs ready, automatically resume enabled failed jobs from their checkpoints
-    const hasPendingOrPaused = this.queue.some(
-      (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
-    );
-    if (!hasPendingOrPaused) {
-      this.retryFailedJobs(false);
-    }
-
-    let completedNaturally = true;
-    let anyJobSucceeded = false;
-    let anyJobFailed = false;
-    try {
-      while (this.isRunning) {
-        let skippedChanged = false;
-        for (const j of this.queue) {
-          if (!j.enabled && j.status === 'pending') {
-            j.status = 'skipped';
-            skippedChanged = true;
-          }
-        }
-        if (skippedChanged) {
-          this.saveSessionToDisk(true);
-          this.broadcastQueue();
-        }
-
-        const job = this.queue.find(
-          (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
-        );
-        if (!job) break;
-
-        await this.executeJob(job);
-        const finalStatus = job.status as QueueJob['status'];
-        if (finalStatus === 'completed') anyJobSucceeded = true;
-        else if (finalStatus === 'error') anyJobFailed = true;
-        if (!this.isRunning) {
-          completedNaturally = false;
-          break;
-        }
-      }
-    } finally {
-      this.isRunning = false;
-      this.activeJobId = null;
-      this.activeChildren.clear();
-      this.disableKeepAwake();
-      if (!this.isPaused && this.queue.some((j) => j.enabled && j.status === 'paused')) {
-        this.isPaused = true;
-      }
+  public startQueue(): Promise<void> {
+    if (this.isRunning || this.queueLoopPromise) return this.queueLoopPromise ?? Promise.resolve();
+    const runLoop = async (): Promise<void> => {
+      this.isRunning = true;
+      this.isPaused = false;
+      if (this.preventSleep) this.enableKeepAwake();
       this.saveSessionToDisk(true);
       this.broadcastQueue();
-      if (completedNaturally && !this.isPaused && this.postQueueAction !== 'none') {
-        if (anyJobFailed || !anyJobSucceeded) {
-          this.appendLog(
-            'warn',
-            'Power',
-            `Skipping post-queue "${this.postQueueAction}" because ${anyJobFailed ? 'a job failed' : 'no jobs completed'}.`
+
+      // If there are no pending/paused jobs ready, automatically resume enabled failed jobs from their checkpoints
+      const hasPendingOrPaused = this.queue.some(
+        (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
+      );
+      if (!hasPendingOrPaused) {
+        this.retryFailedJobs(false);
+      }
+
+      let completedNaturally = true;
+      let anyJobSucceeded = false;
+      let anyJobFailed = false;
+      try {
+        while (this.isRunning) {
+          let skippedChanged = false;
+          for (const j of this.queue) {
+            if (!j.enabled && j.status === 'pending') {
+              j.status = 'skipped';
+              skippedChanged = true;
+            }
+          }
+          if (skippedChanged) {
+            this.saveSessionToDisk(true);
+            this.broadcastQueue();
+          }
+
+          const job = this.queue.find(
+            (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
           );
-        } else {
-          this.broadcast('power_countdown', { action: this.postQueueAction, seconds: 60 });
+          if (!job) break;
+
+          await this.executeJob(job);
+          const finalStatus = job.status as QueueJob['status'];
+          if (finalStatus === 'completed') anyJobSucceeded = true;
+          else if (finalStatus === 'error') anyJobFailed = true;
+          if (!this.isRunning) {
+            completedNaturally = false;
+            break;
+          }
+        }
+      } finally {
+        this.isRunning = false;
+        this.activeJobId = null;
+        this.activeChildren.clear();
+        this.queueLoopPromise = null;
+        this.disableKeepAwake();
+        if (!this.isPaused && this.queue.some((j) => j.enabled && j.status === 'paused')) {
+          this.isPaused = true;
+        }
+        this.saveSessionToDisk(true);
+        this.broadcastQueue();
+        if (completedNaturally && !this.isPaused && this.postQueueAction !== 'none') {
+          if (anyJobFailed || !anyJobSucceeded) {
+            this.appendLog(
+              'warn',
+              'Power',
+              `Skipping post-queue "${this.postQueueAction}" because ${anyJobFailed ? 'a job failed' : 'no jobs completed'}.`
+            );
+          } else {
+            this.broadcast('power_countdown', { action: this.postQueueAction, seconds: 60 });
+          }
         }
       }
-    }
+    };
+
+    const p = runLoop();
+    this.queueLoopPromise = p;
+    return p;
   }
 
   private registerChild(proc: ChildProcess): void {
@@ -1903,6 +2167,7 @@ while ($true) { Start-Sleep -Seconds 30 }
         fs.statSync(outPath).size > 512
       ) {
         result.set(item.outIdx, outPath);
+        job.cachedAudioCount = result.size;
         this.appendLog(
           'info',
           'Recovery',
@@ -1913,7 +2178,13 @@ while ($true) { Start-Sleep -Seconds 30 }
       }
     }
 
-    if (pending.length === 0) return result;
+    if (pending.length === 0) {
+      if (result.size > 0) {
+        job.cachedAudioCount = result.size;
+        this.broadcastQueue();
+      }
+      return result;
+    }
 
     const durationSec = cfg.probe?.durationSec ?? 0;
     const [minPct, maxPct] = progressRange;
@@ -2048,12 +2319,14 @@ while ($true) { Start-Sleep -Seconds 30 }
           if (code === 0 && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 512) {
             fs.renameSync(item.tmpPath, item.outPath);
             result.set(item.outIdx, item.outPath);
+            job.cachedAudioCount = result.size;
             checkpoint.encodedAudioPaths = {
               ...(checkpoint.encodedAudioPaths || {}),
               [item.outIdx]: item.outPath,
             };
             completedCount++;
             writeCheckpoint();
+            this.broadcastQueue();
             this.appendLog(
               'success',
               'Audio',
@@ -3169,6 +3442,7 @@ while ($true) { Start-Sleep -Seconds 30 }
             fs.statSync(candidateRpu).size > 0
           ) {
             extractedRpuPath = candidateRpu;
+            job.hasCachedRpu = true;
             this.appendLog(
               'info',
               'Recovery',
@@ -3226,6 +3500,7 @@ while ($true) { Start-Sleep -Seconds 30 }
                 if (job.status === 'running' && fs.existsSync(tmpRpu) && fs.statSync(tmpRpu).size > 0) {
                   fs.renameSync(tmpRpu, candidateRpu);
                   extractedRpuPath = candidateRpu;
+                  job.hasCachedRpu = true;
                   checkpoint.extractedRpuPath = candidateRpu;
                   writeCheckpoint();
                   this.appendLog(
@@ -3257,6 +3532,7 @@ while ($true) { Start-Sleep -Seconds 30 }
             fs.statSync(candidateHdr10p).size > 0
           ) {
             extractedHdr10pPath = candidateHdr10p;
+            job.hasCachedHdr10p = true;
             this.appendLog(
               'info',
               'Recovery',
@@ -3304,6 +3580,7 @@ while ($true) { Start-Sleep -Seconds 30 }
                 ) {
                   fs.renameSync(tmpHdr10p, candidateHdr10p);
                   extractedHdr10pPath = candidateHdr10p;
+                  job.hasCachedHdr10p = true;
                   checkpoint.extractedHdr10pPath = candidateHdr10p;
                   writeCheckpoint();
                   this.appendLog(

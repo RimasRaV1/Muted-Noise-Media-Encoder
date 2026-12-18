@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Film,
   ListVideo,
   Play,
   RotateCcw,
@@ -20,6 +21,7 @@ interface QueueTabProps {
   onToggleJob: (id: string) => void;
   onMoveJob: (id: string, direction: 'up' | 'down') => void;
   onRetryJob: (id: string) => void;
+  onRedoVideo: (job: QueueJob) => void;
   onRetryFailed: () => void;
   onRemoveJob: (id: string) => void;
   onClearCompleted: () => void;
@@ -35,6 +37,7 @@ export const QueueTab: React.FC<QueueTabProps> = ({
   onToggleJob,
   onMoveJob,
   onRetryJob,
+  onRedoVideo,
   onRetryFailed,
   onRemoveJob,
   onClearCompleted,
@@ -155,6 +158,17 @@ export const QueueTab: React.FC<QueueTabProps> = ({
               {queue.map((job, idx) => {
                 const canResume = job.status === 'error' || job.status === 'paused';
                 const canRequeue = job.status === 'cancelled';
+                const isVideoJob =
+                  job.config.video.codec !== 'none' && job.config.probe?.hasVideo !== false;
+                const canRedoVideo =
+                  isVideoJob &&
+                  (job.status === 'paused' ||
+                    job.status === 'error' ||
+                    (job.status === 'running' &&
+                      (job.progress > 0 ||
+                        Boolean(job.cachedAudioCount) ||
+                        job.oversizedState === 'oversized' ||
+                        job.oversizedState === 'warning')));
                 return (
                   <tr
                     key={job.id}
@@ -217,6 +231,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                           Chunks: {job.chunksDone ?? 0}/{job.chunksTotal}
                         </div>
                       ) : null}
+                      {job.cachedAudioCount && job.cachedAudioCount > 0 ? (
+                        <div className="text-[10px] text-[#34D399] tabular-nums">
+                          ✓ {job.cachedAudioCount} {t.cachedAudioBadge || 'audio cached'}
+                        </div>
+                      ) : null}
                     </td>
 
                     <td className="py-2 px-2.5">
@@ -276,6 +295,21 @@ export const QueueTab: React.FC<QueueTabProps> = ({
 
                     <td className="py-2 px-2.5">
                       <div className="flex items-center justify-end gap-1.5">
+                        {canRedoVideo && (
+                          <button
+                            type="button"
+                            onClick={() => onRedoVideo(job)}
+                            title={t.redoVideoTitle || 'Redo Video Only (Keep Audio & Metadata)'}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border whitespace-nowrap cursor-pointer ${
+                              job.oversizedState === 'oversized' || job.oversizedState === 'warning'
+                                ? 'bg-[#2A1F14] text-[#FBBF24] border-[#6B4A1E] hover:bg-[#38291A]'
+                                : 'bg-[#17212A] text-[#9EC5FE] border-[#293B52] hover:bg-[#1E2C3B]'
+                            }`}
+                          >
+                            <Film className="w-3 h-3" />
+                            {t.redoVideoBtn || 'Redo Video'}
+                          </button>
+                        )}
                         {(canResume || canRequeue) && (
                           <button
                             type="button"

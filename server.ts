@@ -21,9 +21,12 @@ import {
 import type {
   DeinterlaceMode,
   EncoderConfig,
+  FilterConfig,
+  HdrConfig,
   OversizedAction,
   PostQueueAction,
   ToolId,
+  VideoConfig,
 } from './src/types/encoder.ts';
 
 const IS_TAURI_SIDECAR = process.env.TAURI_APP === '1';
@@ -628,6 +631,24 @@ app.post('/api/queue/:id/retry', (req: Request, res: Response) => {
     void engine.startQueue();
   }
   res.json({ ok, queue: engine.queue });
+});
+
+app.post('/api/queue/:id/redo-video', async (req: Request, res: Response) => {
+  const { video, hdr, filters, autoStart } = req.body as {
+    video?: VideoConfig;
+    hdr?: HdrConfig;
+    filters?: FilterConfig;
+    autoStart?: boolean;
+  };
+  const updated = await engine.redoVideoOnly(String(req.params.id), { video, hdr, filters });
+  if (!updated) {
+    res.status(404).json({ ok: false, error: 'Video job not found' });
+    return;
+  }
+  if (autoStart !== false && !engine.isRunning) {
+    void engine.startQueue();
+  }
+  res.json({ ok: true, job: updated, queue: engine.queue });
 });
 
 app.post('/api/queue/retry-failed', (req: Request, res: Response) => {

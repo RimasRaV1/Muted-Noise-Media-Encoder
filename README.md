@@ -1,40 +1,47 @@
 # Muted Noise Media Encoder
 
 **Version:** `2026.12.1`  
+**License:** [MIT License](./LICENSE) (see [Third-Party Tools & Licenses](./THIRD_PARTY_LICENSES.md))  
 **Platforms:** Windows · macOS (Apple Silicon & Intel) · Linux (Tauri v2 Desktop App)
 
-A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tritium** parallel keyframe-aligned chunked encoding, full **Dolby Vision / HDR10+ / HDR10** preservation, true **10-bit SDR → HDR10/HLG** conversion, **Audio-Only** transcoding, reusable **JSON batch presets**, and a **60-language** interface.
+A modern, local-first desktop video & audio encoder built around **keyframe-aligned parallel segmentation with crash/power-loss auto-resume**, **Redo Video Only** (re-encode video with updated settings while keeping already-encoded audio & HDR metadata), and **simple visual Autocrop, interactive crop & rotation** — alongside full **Dolby Vision / HDR10+ / HDR10** preservation, true **10-bit SDR → HDR10/HLG** conversion, **Target File Size (1-Pass / 2-Pass VBR)**, **Pause & Hibernate**, and a **60-language** interface.
 
 ---
 
-## Key Advantages / Pagrindiniai privalumai
+## Core Strengths / Pagrindiniai privalumai
 
-- **Native Cross-Platform Desktop App
-  Built with **Tauri v2** (native WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux). Launches as a native desktop app with an automatic invisible local engine on a dynamic free port (`127.0.0.1:0`), allowing multiple encoding apps to run side by side without port `3000` collisions.
-- **System Tray & Safe Close Dialog**
-  Closing the window lets you choose whether to **Stop Encoding & Exit**, **Minimize to System Tray** (continues encoding in the background with live progress tooltip and tray pause/resume), or **Minimize to Taskbar**.
-- **Native Parallel SVT-AV1-Tritium Segmentation & Auto-Resume Checkpoints**
-  Splits video cleanly on keyframes (`0 GB` intermediate video copies) across `1–8` parallel `SvtAv1EncApp` workers. Every finished chunk is saved as a checkpoint — if encoding is paused, stopped, or interrupted by a power loss, it resumes without losing completed work.
+### 1. Keyframe-Aligned Segmentation, Crash/Power-Loss Resume & Redo Video Only (Keep Encoded Audio)
+- **Zero-Copy Keyframe Segmentation & Checkpoints:** Splits video cleanly on keyframes (`0 GB` intermediate video copies) across `1–8` parallel `SvtAv1EncApp` workers. Every finished chunk, audio track, and extracted HDR metadata file is saved as an atomic checkpoint — if encoding is paused, interrupted by a crash, or cut off by a power loss, it resumes right where it left off without losing completed work.
+- **Catch Oversized Encodes Early & Redo Video Only:** Live final file size estimation projects total output size from the average encoding bitrate as encoding progresses, with an **Oversized Encode Guard** (`Warn Only`, `Pause`, or `Pause & Hibernate`). If an encode is trending larger than the source (or target size), you do **not** have to throw away the audio tracks you already transcoded: click **Redo Video**, raise CRF or switch to **Target File Size (1-Pass / 2-Pass VBR)**, and re-encode **only the video** while instantly reusing all already-encoded audio tracks, extracted Dolby Vision RPU / HDR10+ metadata, subtitles, chapters, and keyframe index.
+
+### 2. Simple Visual Autocrop, Drag-Handle Crop & Orientation-Aware Rotation
+- **Effortless Preview & Crop Workflow:** Real FFmpeg frame extraction with timeline scrubbing, 1-click multi-point **Autocrop** (with instant **Undo** and **Reset**), and interactive drag-handle cropping right on the preview frame.
+- **Clean Rotation & Flip That Just Works:** Rotate (`90° CW`, `90° CCW`, `180°`) and Flip (`Horizontal`, `Vertical`, `Both`) automatically transform crop coordinates and adjust landscape/portrait resize presets (16:9 & 9:16 vertical) without manual filter math, paired with **Deinterlace** (`bwdif`, `yadif`, `w3fdif`).
+
+---
+
+## Additional Features
+
+- **Target File Size (1-Pass & 2-Pass VBR) + Bitrate Budget Calculator**
+  Switch between **Quality (CRF)** and **Target File Size (VBR)** for SVT-AV1-Tritium, H.265 (`libx265`), H.264 (`libx264`), VP9 (`libvpx-vp9`), and FFmpeg SVT-AV1. Choose fixed `MB`/`GB`, `% of source`, or quick size presets (`25%`, `50%`, `70%`, `700 MB`, `2 GB`, `4.7 GB`, `8 GB`), select **1-Pass** or **2-Pass VBR**, and inspect the live breakdown of video, audio, and container overhead before encoding.
+- **Pause & Hibernate (True OS Hibernation) & Queue Power Management**
+  Reorderable job queue with skip checkboxes, **Prevent Sleep** during encoding (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` on Linux), an on-demand **Pause & Hibernate** button during active encodes (plus automatic **Pause & Hibernate** if an encode trends oversized), and a 60-second cancellable post-queue **Sleep**, **Hibernate**, or **Shut Down** action (with an instant **Hibernate Now** option).
+- **Native Cross-Platform Desktop App (Tauri v2) & System Tray**
+  Built with **Tauri v2** (native WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux) with an automatic invisible local engine on a dynamic free port (`127.0.0.1:0`), allowing multiple encoding apps to run side by side without port collisions. Closing the window lets you choose **Stop Encoding & Exit**, **Minimize to System Tray** (continues in the background with tray pause/resume), or **Minimize to Taskbar**.
 - **Frame-Accurate Dolby Vision RPU & HDR10+ Dynamic Metadata**
   Automatically detects HDR10, HDR10+, HLG, and Dolby Vision profiles via `ffprobe`. Extracts and slices Dolby Vision RPU (`dovi_tool`) and HDR10+ JSON (`hdr10plus_tool`) frame-accurately per segment and re-injects them seamlessly.
-- **True 10-Bit SDR → HDR10 / HLG Conversion**
-  Context-aware HDR tab switches automatically for SDR sources (`Keep SDR` vs `Convert to HDR`). Uses a floating-point 33³ tetrahedral 3D LUT pipeline (`format=rgb48le` → `lut3d` → `yuv420p10le`) with selectable inverse tone-mapping curves (**ITU-R BT.2408-5**, **ACES Filmic**, **Reinhard**, **ST 2084 PQ**), CIE chromaticity **skin-tone protection**, specular bloom, shadow lift, gamut expansion, Rec.709 → BT.2020 matrix, live Rec.709-safe A/B preview, and official HDR10 bitstream & container tags (recognized by PotPlayer, VLC, TVs, and YouTube).
-- **High-Quality HDR → SDR Tone Mapping**
-  Supports `libplacebo` and `zscale` engines with `BT.2446a`, `Hable`, `Mobius`, `Reinhard`, and `Spline` curves and configurable target peak nits.
+- **True 10-Bit SDR → HDR10 / HLG Conversion & HDR → SDR Tone Mapping**
+  Context-aware HDR tab switches automatically for SDR sources (`Keep SDR` vs `Convert to HDR`), using a floating-point 33³ tetrahedral 3D LUT pipeline (`format=rgb48le` → `lut3d` → `yuv420p10le`) with selectable inverse tone-mapping curves (**ITU-R BT.2408-5**, **ACES Filmic**, **Reinhard**, **ST 2084 PQ**), CIE chromaticity skin-tone protection, live Rec.709-safe A/B preview, and official HDR10 bitstream/container tags. For HDR → SDR, supports `libplacebo` and `zscale` engines with `BT.2446a`, `Hable`, `Mobius`, `Reinhard`, and `Spline` curves.
 - **Multi-Codec Video + Audio-Only Mode (`Video Codec: None`)**
   Supports **SVT-AV1-Tritium**, **H.265 (`libx265` 10-bit)**, **H.264 (`libx264`)**, **VP9 (`libvpx-vp9`)**, **SVT-AV1 (FFmpeg)**, **ProRes 422 HQ**, **Copy (Passthrough)**, and **None (Audio Only)** for direct audio transcoding/extraction with automatic container matching (`.opus`, `.m4a`, `.mp3`, `.flac`, `.wav`, `.ogg`, `.mka`).
 - **Parallel Multi-Track Audio, Subtitles & Chapters**
   Transcode multiple audio tracks in parallel (default **Opus** preserving `7.1`, `5.1`, `2.0`, `1.0` layouts, plus AAC, MP3, FLAC, WAV PCM 16-bit, or Copy), manage internal/external subtitles (`.srt`, `.ass`, `.vtt`, `.sup`) with drag-and-drop, and preserve chapter markers.
-- **Interactive Video Preview & Filters**
-  Real FFmpeg frame extraction with timeline scrubbing, interactive drag-handle **Crop** overlay, automatic black-bar **Autocrop** with Undo, **Deinterlace** (`bwdif`, `yadif`, `w3fdif`), **Flip**, **Rotate**, and orientation-aware **Resize** (16:9 & 9:16 vertical).
-- **2-Tier Live Progress**
-  Displays both **Active Task(s)** (including parallel audio tracks or parallel video segments with live `fps` / speed) and **Overall Progress** in the bottom control bar, plus a full searchable command & error log.
+- **2-Tier Live Progress & Searchable Log**
+  Displays both **Active Task(s)** (parallel audio tracks or parallel video segments with live `fps`/speed) and **Overall Progress** (including live estimated final file size) in the bottom control bar, plus a full searchable command & error log.
 - **Reusable Batch Presets (`.json`)**
-  Export your full encoder setup (video, audio rules, subtitle rules, HDR, filters, container) into a clean `.json` preset file, load presets via button or drag-and-drop anywhere on the window, save to a Quick-Load list, and pin an active preset to auto-apply across batch files.
+  Export your full encoder setup (video, rate control/target size, audio rules, subtitle rules, HDR, filters, container) into a `.json` preset file, load presets via button or drag-and-drop anywhere on the window, save to a Quick-Load list, and pin an active preset to auto-apply across batch files.
 - **1-Click Portable Tool Manager (`./tools/`) + Homebrew / System Auto-Detection**
-  Automatically verifies and installs/updates `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix (mkvmerge)`, `dovi_tool`, and `hdr10plus_tool` into a local writable folder. On macOS and Linux, existing Homebrew (`/opt/homebrew/bin`) or package-manager (`/usr/bin`) binaries are also detected automatically.
-- **Queue & Power Management**
-  Reorderable job queue with skip checkboxes, **Prevent Sleep** during encoding (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` on Linux), and a 60-second cancellable post-queue **Sleep** or **Shut Down** action.
+  Verifies and installs/updates `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix (mkvmerge)`, `dovi_tool`, and `hdr10plus_tool` into a local writable folder, or automatically detects binaries installed via Homebrew or your Linux package manager.
 - **60-Language UI with RTL Support**
   Automatic browser/region language detection, smart search & sorting (Smart / Region / A–Z), and full RTL layout support.
 
@@ -63,16 +70,33 @@ Open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`
 
 ---
 
+## License & Third-Party Credits
+
+**Muted Noise Media Encoder** is open-source software licensed under the **[MIT License](./LICENSE)**.
+
+Muted Noise Media Encoder executes external command-line tools as separate OS processes (downloaded on demand by the user into `./tools/` or detected from system installations). Each external tool retains its own copyright and license:
+
+- **FFmpeg & FFprobe** — by the **FFmpeg Developers** (created by Fabrice Bellard; maintained by Michael Niedermayer & community), portable builds by **BtbN** ([BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)) — **GPL v3.0** (for GPL builds) / LGPL v2.1+
+- **SVT-AV1-Tritium** — by **Uranite** ([Uranite/svt-av1-tritium](https://github.com/Uranite/svt-av1-tritium)), based on **SVT-AV1** by **Alliance for Open Media (AOMedia)** & **Intel Corporation** — **BSD-3-Clause Clear License**
+- **MKVToolNix (`mkvmerge`)** — by **Moritz Bunkus** ([mkvtoolnix.download](https://mkvtoolnix.download)) — **GPL v2.0**
+- **dovi_tool** — by **quietvoid** ([quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) — **MIT License**
+- **hdr10plus_tool** — by **quietvoid** ([quietvoid/hdr10plus_tool](https://github.com/quietvoid/hdr10plus_tool)) — **MIT License**
+
+See [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for the complete list of third-party tools, codecs, frameworks, authors, and license details.
+
+---
+
 ## Lietuviškas aprašymas (Santrauka)
 
-**Muted Noise Media Encoder** — tai moderni **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa.
+**Muted Noise Media Encoder** — tai atvirojo kodo (**MIT licencija**) **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa.
 
-### Kodėl verta rinktis?
-1. **Tikra darbalaukio programa Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz` su automatiniu nematomu vietiniu varikliu, nuleidimu į dėklą (System Tray) ir saugiu išjungimo dialogu kodavimo metu.
-2. **SVT-AV1-Tritium lygiagretus segmentavimas su tęsimu (Checkpoint)** — skaido vaizdą pagal raktinius kadrus be tarpinių gigabaitų kopijų, koduoja keliais procesais vienu metu ir leidžia tęsti darbą po pauzės ar elektros dingimo.
-3. **Pilnas HDR, Dolby Vision, HDR10+ ir tikras 10-bit SDR → HDR10/HLG** — automatiškai išsaugo Dolby Vision RPU ir HDR10+ metaduomenis kiekvienam segmentui, atlieka aukštos kokybės HDR → SDR (libplacebo/zscale) bei 10 bitų 3D LUT SDR → HDR10 konvertavimą su odos tonų apsauga ir gyva A/B peržiūra.
-4. **Tik garso režimas (`Video Codec: None`)** — leidžia perkoduoti garso failus ar išskirti garso takelius tiesiai į OPUS, M4A, MP3, FLAC, WAV, OGG ar MKA.
-5. **Paketinių nustatymų šablonai (`.json`)** — eksportuokite ir įkelkite (arba tiesiog užtempkite ant lango) nustatymų profilius ir automatiškai taikykite juos visiems naujai įkeliamiems failams.
-6. **Dviejų lygių progreso juosta** — rodo tiek dabar lygiagrečiai vykdomas užduotis (garso takelius ar vaizdo segmentus), tiek bendrą kodavimo progresą.
-7. **Automatinis įrankių diegimas 1 paspaudimu + Homebrew / sistemos atpažinimas** — `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool` įdiegiami į vietinį `./tools/` aplanką arba automatiškai atpažįstami iš macOS/Linux paketų tvarkyklių.
-8. **60 kalbų sąsaja** su išmaniąja paieška ir automatiniu regiono atpažinimu.
+### 2 pagrindiniai privalumai
+1. **Segmentavimas pagal raktinius kadrus, tęsimas po elektros dingimo ar klaidos ir „Perdaryti tik video“ (išsaugant garsą)** — skaido vaizdą be tarpinių gigabaitų kopijų į `1–8` lygiagrečius segmentus ir išsaugo kiekvieną užbaigtą segmentą, garso takelį bei HDR metaduomenis kaip atkūrimo tašką (checkpoint). Jei gyva galutinio failo dydžio prognozė parodo, kad vaizdas bus didesnis už originalą, galite pristabdyti, pakeisti CRF arba pasirinkti tikslinį failo dydį (1-Pass / 2-Pass VBR) ir **perdaryti tik video** — jau užkoduoti garso takeliai ir Dolby Vision / HDR10+ duomenys išsaugomi ir panaudojami iš karto be pakartotinio kodavimo.
+2. **Paprastas vizualus apkirpimas (Autocrop) ir pasukimas (Rotate)** — gyva kadrų peržiūra, 1 paspaudimo automatinis juodų juostų apkirpimas su **Atšaukti (Undo)**, tempimo rankenėlės tiesiai ant kadro bei pasukimas (`90° CW`, `90° CCW`, `180°`) ir apvertimas, kurie automatiškai pritaiko apkirpimo koordinates ir 16:9 / 9:16 raiškos nustatymus.
+
+### Kiti privalumai
+- **Tikslinis failo dydis (1-Pass / 2-Pass VBR) ir Pause & Hibernate** — bitreito skaičiuoklė pagal MB/GB ar % nuo originalo, automatinė apsauga nuo per didelio failo (įspėjimas, pauzė arba pauzė + tikra sistemos hibernacija).
+- **Tikra darbalaukio programa Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz`, nuleidimas į dėklą (System Tray) ir saugus išjungimo dialogas.
+- **Pilnas HDR, Dolby Vision, HDR10+ ir tikras 10-bit SDR → HDR10/HLG** — raktiniams segmentams tikslus Dolby Vision RPU ir HDR10+ išsaugojimas, HDR → SDR (libplacebo/zscale) bei 10 bitų 3D LUT SDR → HDR10 konvertavimas su odos tonų apsauga ir gyva A/B peržiūra.
+- **Tik garso režimas (`Video Codec: None`) ir lygiagretus daugiatakelis garsas** — OPUS (7.1/5.1/2.0/1.0), M4A, MP3, FLAC, WAV, OGG, MKA, subtitrai ir skyriai.
+- **Paketinių nustatymų šablonai (`.json`), 1 paspaudimo įrankių diegimas ir 60 kalbų sąsaja.**

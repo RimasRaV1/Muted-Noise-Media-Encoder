@@ -5,6 +5,7 @@ import { BottomControlBar } from './components/BottomControlBar.tsx';
 import { CloseConfirmModal } from './components/CloseConfirmModal.tsx';
 import { LanguagePicker } from './components/LanguagePicker.tsx';
 import { PreviewFiltersPanel } from './components/PreviewFiltersPanel.tsx';
+import { RedoVideoModal } from './components/RedoVideoModal.tsx';
 import { AudioTab } from './components/tabs/AudioTab.tsx';
 import { FilesTab } from './components/tabs/FilesTab.tsx';
 import { HdrTab } from './components/tabs/HdrTab.tsx';
@@ -40,6 +41,7 @@ import {
   pauseLocalQueue,
   probeLocalFile,
   readLocalPresetFile,
+  redoLocalQueueJobVideo,
   removeLocalQueueJob,
   retryLocalFailedQueue,
   retryLocalQueueJob,
@@ -658,10 +660,24 @@ export default function App() {
     setQueue(nextQueue);
   }, []);
 
+  const [redoVideoJob, setRedoVideoJob] = useState<QueueJob | null>(null);
+
   const handleRetryJob = useCallback(async (id: string) => {
     const nextQueue = await retryLocalQueueJob(id, true);
     setQueue(nextQueue);
   }, []);
+
+  const handleConfirmRedoVideo = useCallback(
+    async (jobId: string, nextVideo: VideoConfig, autoStart: boolean) => {
+      setRedoVideoJob(null);
+      const nextQueue = await redoLocalQueueJobVideo(jobId, {
+        video: nextVideo,
+        autoStart,
+      });
+      setQueue(nextQueue);
+    },
+    []
+  );
 
   const handleRetryFailed = useCallback(async () => {
     const nextQueue = await retryLocalFailedQueue(true);
@@ -1391,6 +1407,7 @@ export default function App() {
               onToggleJob={handleToggleJob}
               onMoveJob={handleMoveJob}
               onRetryJob={handleRetryJob}
+              onRedoVideo={(job) => setRedoVideoJob(job)}
               onRetryFailed={handleRetryFailed}
               onRemoveJob={handleRemoveJob}
               onClearCompleted={handleClearCompleted}
@@ -1486,7 +1503,20 @@ export default function App() {
             void triggerLocalPowerAction(actionToRun);
           }
         }}
+        onRedoActiveVideo={(job) => setRedoVideoJob(job)}
       />
+      {redoVideoJob && (
+        <RedoVideoModal
+          key={redoVideoJob.id}
+          job={redoVideoJob}
+          currentEditorVideo={config.video}
+          t={t}
+          onConfirm={(jobId, nextVideo, autoStart) => {
+            void handleConfirmRedoVideo(jobId, nextVideo, autoStart);
+          }}
+          onClose={() => setRedoVideoJob(null)}
+        />
+      )}
       <CloseConfirmModal
         open={showCloseModal}
         isEncoding={isRunning}

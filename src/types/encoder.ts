@@ -379,6 +379,9 @@ export interface QueueJob {
   oversizedState?: OversizedState;
   oversizedReason?: string;
   oversizedActionTriggered?: boolean;
+  cachedAudioCount?: number;
+  hasCachedRpu?: boolean;
+  hasCachedHdr10p?: boolean;
   errorMessage?: string;
 }
 

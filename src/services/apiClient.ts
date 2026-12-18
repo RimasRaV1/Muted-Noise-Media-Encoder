@@ -2,6 +2,8 @@ import type {
   CropValues,
   DeinterlaceMode,
   EncoderConfig,
+  FilterConfig,
+  HdrConfig,
   MediaProbeInfo,
   OversizedAction,
   PostQueueAction,
@@ -9,6 +11,7 @@ import type {
   ServerHealth,
   ToolId,
   ToolInfo,
+  VideoConfig,
 } from '../types/encoder.ts';
 
 export async function checkBackendHealth(): Promise<ServerHealth | null> {
@@ -179,6 +182,24 @@ export async function retryLocalQueueJob(id: string, autoStart = true): Promise<
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ autoStart }),
+  });
+  const data = (await resp.json()) as { queue?: QueueJob[] };
+  return data.queue ?? [];
+}
+
+export async function redoLocalQueueJobVideo(
+  id: string,
+  payload: {
+    video?: VideoConfig;
+    hdr?: HdrConfig;
+    filters?: FilterConfig;
+    autoStart?: boolean;
+  }
+): Promise<QueueJob[]> {
+  const resp = await fetch(`/api/queue/${encodeURIComponent(id)}/redo-video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
   const data = (await resp.json()) as { queue?: QueueJob[] };
   return data.queue ?? [];
