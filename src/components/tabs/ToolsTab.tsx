@@ -110,11 +110,11 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-[#262B35] bg-[#15181E] text-[#9AA3B2]">
-              <th className="py-2 px-3">Tool</th>
-              <th className="py-2 px-3">Binary Path</th>
-              <th className="py-2 px-3">Version / Source</th>
-              <th className="py-2 px-3 w-36">Status</th>
-              <th className="py-2 px-3 w-40 text-right">Action</th>
+              <th className="py-2 px-3">{t.toolColName}</th>
+              <th className="py-2 px-3">{t.toolColPath}</th>
+              <th className="py-2 px-3">{t.toolColVersion}</th>
+              <th className="py-2 px-3 w-36">{t.colStatus}</th>
+              <th className="py-2 px-3 w-40 text-right">{t.toolColAction}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#222730]">

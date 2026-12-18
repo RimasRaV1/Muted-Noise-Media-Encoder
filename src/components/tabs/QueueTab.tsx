@@ -149,8 +149,8 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                 <th className="py-2 px-2 w-20">{t.trackOrder}</th>
                 <th className="py-2 px-2.5 min-w-[220px]">{t.inputLabel} / {t.outputLabel}</th>
                 <th className="py-2 px-2.5 min-w-[160px]">{t.videoCodec}</th>
-                <th className="py-2 px-2.5 w-36">Progress</th>
-                <th className="py-2 px-2.5 w-24">Status</th>
+                <th className="py-2 px-2.5 w-36">{t.colProgress || 'Progress'}</th>
+                <th className="py-2 px-2.5 w-24">{t.colStatus || 'Status'}</th>
                 <th className="py-2 px-2.5 w-32 text-right" />
               </tr>
             </thead>
@@ -228,7 +228,7 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                       {job.summary}
                       {job.chunksTotal ? (
                         <div className="text-[10px] text-[#6E7787] tabular-nums">
-                          Chunks: {job.chunksDone ?? 0}/{job.chunksTotal}
+                          {t.chunksLabel || 'Chunks'}: {job.chunksDone ?? 0}/{job.chunksTotal}
                         </div>
                       ) : null}
                       {job.cachedAudioCount && job.cachedAudioCount > 0 ? (

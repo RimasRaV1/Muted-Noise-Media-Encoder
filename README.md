@@ -6,6 +6,8 @@
 
 A modern, local-first desktop video & audio encoder built around **keyframe-aligned parallel segmentation with crash/power-loss auto-resume**, **Redo Video Only** (re-encode video with updated settings while keeping already-encoded audio & HDR metadata), and **simple visual Autocrop, interactive crop & rotation** — alongside full **Dolby Vision / HDR10+ / HDR10** preservation, true **10-bit SDR → HDR10/HLG** conversion, **Target File Size (1-Pass / 2-Pass VBR)**, **Pause & Hibernate**, and a **60-language** interface.
 
+![Muted Noise Media Encoder](./public/assets/aistudio/Muted_Noise_Media_Encoder_QE1UclPHn3_3728eed6.png)
+
 ---
 
 ## Core Strengths / Pagrindiniai privalumai
@@ -49,7 +51,7 @@ A modern, local-first desktop video & audio encoder built around **keyframe-alig
 
 ## Download & Installation
 
-Download the latest version for your operating system from the **Releases** page:
+Download the latest version for your operating system from the **[Releases](https://github.com/RimasRaV1/Muted-Noise-Media-Encoder/releases)** page:
 
 ### Windows (x64)
 - **Installer (`MutedNoiseMediaEncoder-2026.12.1-Setup.exe`)** — Standard per-user Windows installer (no Administrator privileges required, avoids Windows Protected Folder restrictions).

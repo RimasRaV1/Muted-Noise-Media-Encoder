@@ -301,7 +301,7 @@ export const RedoVideoModal: React.FC<RedoVideoModalProps> = ({
                       />
                     </div>
                     <div className="flex flex-col gap-1">
-                      <label className="text-[11px] text-[#9AA3B2]">Workers</label>
+                      <label className="text-[11px] text-[#9AA3B2]">{t.workers}</label>
                       <input
                         type="number"
                         min={1}
@@ -461,17 +461,19 @@ export const RedoVideoModal: React.FC<RedoVideoModalProps> = ({
                 <div className="rounded bg-[#171C26] border border-[#2B3344] px-3 py-2 flex flex-col gap-1 font-mono text-[11px]">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[#CBD3DF]">
                     <span>
-                      Target: <strong className="text-[#E8ECF2]">{formatFileSize(budget.targetBytes)}</strong>
+                      {t.targetSizeLabel}:{' '}
+                      <strong className="text-[#E8ECF2]">{formatFileSize(budget.targetBytes)}</strong>
                     </span>
                     <span>
-                      Video:{' '}
+                      {t.targetSizeBudgetVideo}:{' '}
                       <strong className="text-[#7AB7FF]">
                         {budget.videoBitrateKbps.toLocaleString('en-US')} kb/s
                       </strong>
                     </span>
                   </div>
                   <div className="text-[10px] text-[#8E98AA]">
-                    Audio: {formatFileSize(budget.audioBytes)} · Overhead &amp; Subs:{' '}
+                    {t.targetSizeBudgetAudio}: {formatFileSize(budget.audioBytes)} ·{' '}
+                    {t.targetSizeBudgetOverhead}:{' '}
                     {formatFileSize(budget.overheadBytes + budget.subtitleBytes)}
                   </div>
                   {budget.exceedsAudioBudget && (

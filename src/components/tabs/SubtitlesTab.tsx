@@ -209,7 +209,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
                     <td className="py-2 px-2.5 font-mono text-[#CBD3DF]">
                       {tr.codec}
                       {tr.externalPath && (
-                        <div className="text-[10px] text-[#7AB7FF]">External</div>
+                        <div className="text-[10px] text-[#7AB7FF]">{t.externalSubBadge}</div>
                       )}
                     </td>
 

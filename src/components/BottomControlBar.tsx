@@ -139,7 +139,7 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
                 >
                   <Moon className="w-3.5 h-3.5" />
                   <span className="hidden 2xl:inline">{t.pauseAndHibernate}</span>
-                  <span className="2xl:hidden">Hibernate</span>
+                  <span className="2xl:hidden">{t.powerHibernateShort}</span>
                 </button>
               )}
               <button
