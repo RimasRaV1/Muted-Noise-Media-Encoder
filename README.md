@@ -9,7 +9,7 @@ A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tr
 
 ## Key Advantages / Pagrindiniai privalumai
 
-- **Native Cross-Platform Desktop App — No `.bat` / Shell Scripts, No Port Conflicts**
+- **Native Cross-Platform Desktop App
   Built with **Tauri v2** (native WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux). Launches as a native desktop app with an automatic invisible local engine on a dynamic free port (`127.0.0.1:0`), allowing multiple encoding apps to run side by side without port `3000` collisions.
 - **System Tray & Safe Close Dialog**
   Closing the window lets you choose whether to **Stop Encoding & Exit**, **Minimize to System Tray** (continues encoding in the background with live progress tooltip and tray pause/resume), or **Minimize to Taskbar**.
@@ -27,7 +27,7 @@ A modern, local-first desktop video & audio encoder designed around **SVT-AV1-Tr
   Transcode multiple audio tracks in parallel (default **Opus** preserving `7.1`, `5.1`, `2.0`, `1.0` layouts, plus AAC, MP3, FLAC, WAV PCM 16-bit, or Copy), manage internal/external subtitles (`.srt`, `.ass`, `.vtt`, `.sup`) with drag-and-drop, and preserve chapter markers.
 - **Interactive Video Preview & Filters**
   Real FFmpeg frame extraction with timeline scrubbing, interactive drag-handle **Crop** overlay, automatic black-bar **Autocrop** with Undo, **Deinterlace** (`bwdif`, `yadif`, `w3fdif`), **Flip**, **Rotate**, and orientation-aware **Resize** (16:9 & 9:16 vertical).
-- **StaxRip-Style 2-Tier Live Progress**
+- **2-Tier Live Progress**
   Displays both **Active Task(s)** (including parallel audio tracks or parallel video segments with live `fps` / speed) and **Overall Progress** in the bottom control bar, plus a full searchable command & error log.
 - **Reusable Batch Presets (`.json`)**
   Export your full encoder setup (video, audio rules, subtitle rules, HDR, filters, container) into a clean `.json` preset file, load presets via button or drag-and-drop anywhere on the window, save to a Quick-Load list, and pin an active preset to auto-apply across batch files.
@@ -73,6 +73,6 @@ Open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`
 3. **Pilnas HDR, Dolby Vision, HDR10+ ir tikras 10-bit SDR → HDR10/HLG** — automatiškai išsaugo Dolby Vision RPU ir HDR10+ metaduomenis kiekvienam segmentui, atlieka aukštos kokybės HDR → SDR (libplacebo/zscale) bei 10 bitų 3D LUT SDR → HDR10 konvertavimą su odos tonų apsauga ir gyva A/B peržiūra.
 4. **Tik garso režimas (`Video Codec: None`)** — leidžia perkoduoti garso failus ar išskirti garso takelius tiesiai į OPUS, M4A, MP3, FLAC, WAV, OGG ar MKA.
 5. **Paketinių nustatymų šablonai (`.json`)** — eksportuokite ir įkelkite (arba tiesiog užtempkite ant lango) nustatymų profilius ir automatiškai taikykite juos visiems naujai įkeliamiems failams.
-6. **StaxRip stiliaus dviejų lygių progreso juosta** — rodo tiek dabar lygiagrečiai vykdomas užduotis (garso takelius ar vaizdo segmentus), tiek bendrą kodavimo progresą.
+6. **Dviejų lygių progreso juosta** — rodo tiek dabar lygiagrečiai vykdomas užduotis (garso takelius ar vaizdo segmentus), tiek bendrą kodavimo progresą.
 7. **Automatinis įrankių diegimas 1 paspaudimu + Homebrew / sistemos atpažinimas** — `FFmpeg`, `FFprobe`, `SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool` įdiegiami į vietinį `./tools/` aplanką arba automatiškai atpažįstami iš macOS/Linux paketų tvarkyklių.
 8. **60 kalbų sąsaja** su išmaniąja paieška ir automatiniu regiono atpažinimu.
