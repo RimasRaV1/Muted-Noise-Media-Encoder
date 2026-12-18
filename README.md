@@ -65,7 +65,7 @@ Open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`
 
 ## Lietuviškas aprašymas (Santrauka)
 
-**Muted Noise Media Encoder** — tai moderni **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa be `.bat` failų ir be užimtų prievadų konfliktų.
+**Muted Noise Media Encoder** — tai moderni **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa.
 
 ### Kodėl verta rinktis?
 1. **Tikra darbalaukio programa Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz` su automatiniu nematomu vietiniu varikliu, nuleidimu į dėklą (System Tray) ir saugiu išjungimo dialogu kodavimo metu.
