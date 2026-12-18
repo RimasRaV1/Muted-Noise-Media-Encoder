@@ -13,6 +13,7 @@ interface BottomControlBarProps {
   canAdd: boolean;
   isRunning: boolean;
   isPaused: boolean;
+  hasResumableJobs?: boolean;
   activeJob: QueueJob | null;
   queueCount: number;
   power: PowerConfig;
@@ -59,6 +60,7 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
   canAdd,
   isRunning,
   isPaused,
+  hasResumableJobs = false,
   activeJob,
   queueCount,
   power,
@@ -100,7 +102,7 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
               className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-medium bg-[#18202D] text-[#7AB7FF] border border-[#2C3A50] hover:bg-[#202C3E] transition-colors disabled:opacity-40 whitespace-nowrap cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              {isPaused ? t.resumeEncoding : t.startEncoding}
+              {isPaused || hasResumableJobs ? t.resumeEncoding : t.startEncoding}
             </button>
           ) : (
             <>

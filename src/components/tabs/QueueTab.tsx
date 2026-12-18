@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowDown, ArrowUp, ListVideo, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ListVideo, Play, RotateCcw, Trash2 } from 'lucide-react';
 import type { JobStatus, QueueJob } from '../../types/encoder.ts';
 
 interface QueueTabProps {
@@ -8,6 +8,8 @@ interface QueueTabProps {
   t: Record<string, string>;
   onToggleJob: (id: string) => void;
   onMoveJob: (id: string, direction: 'up' | 'down') => void;
+  onRetryJob: (id: string) => void;
+  onRetryFailed: () => void;
   onRemoveJob: (id: string) => void;
   onClearCompleted: () => void;
   onClearAll: () => void;
@@ -19,10 +21,14 @@ export const QueueTab: React.FC<QueueTabProps> = ({
   t,
   onToggleJob,
   onMoveJob,
+  onRetryJob,
+  onRetryFailed,
   onRemoveJob,
   onClearCompleted,
   onClearAll,
 }) => {
+  const failedCount = queue.filter((j) => j.status === 'error').length;
+
   const statusLabel = (status: JobStatus): string => {
     switch (status) {
       case 'pending':
@@ -69,6 +75,16 @@ export const QueueTab: React.FC<QueueTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {failedCount > 0 && (
+            <button
+              type="button"
+              onClick={onRetryFailed}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#18202D] text-[#7AB7FF] border border-[#2C3A50] hover:bg-[#202C3E] whitespace-nowrap cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {t.retryFailed || 'Retry Failed'} ({failedCount})
+            </button>
+          )}
           <button
             type="button"
             disabled={queue.length === 0}
@@ -103,114 +119,135 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                 <th className="py-2 px-2.5 min-w-[220px]">{t.inputLabel} / {t.outputLabel}</th>
                 <th className="py-2 px-2.5 min-w-[160px]">{t.videoCodec}</th>
                 <th className="py-2 px-2.5 w-36">Progress</th>
-                <th className="py-2 px-2.5 w-28">Status</th>
-                <th className="py-2 px-2 w-10" />
+                <th className="py-2 px-2.5 w-24">Status</th>
+                <th className="py-2 px-2.5 w-32 text-right" />
               </tr>
             </thead>
             <tbody className="divide-y divide-[#222730]">
-              {queue.map((job, idx) => (
-                <tr
-                  key={job.id}
-                  className={`transition-colors ${
-                    job.enabled
-                      ? 'bg-[#12151A] hover:bg-[#171B22]'
-                      : 'bg-[#101216] opacity-50'
-                  }`}
-                >
-                  <td className="py-2 px-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      disabled={job.status === 'running'}
-                      checked={job.enabled}
-                      onChange={() => onToggleJob(job.id)}
-                      aria-label={`Include ${job.inputName} in queue`}
-                      className="accent-[#7AB7FF] cursor-pointer disabled:opacity-40"
-                    />
-                  </td>
+              {queue.map((job, idx) => {
+                const canResume = job.status === 'error' || job.status === 'paused';
+                const canRequeue = job.status === 'cancelled';
+                return (
+                  <tr
+                    key={job.id}
+                    className={`transition-colors ${
+                      job.enabled
+                        ? 'bg-[#12151A] hover:bg-[#171B22]'
+                        : 'bg-[#101216] opacity-50'
+                    }`}
+                  >
+                    <td className="py-2 px-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        disabled={job.status === 'running'}
+                        checked={job.enabled}
+                        onChange={() => onToggleJob(job.id)}
+                        aria-label={`Include ${job.inputName} in queue`}
+                        className="accent-[#7AB7FF] cursor-pointer disabled:opacity-40"
+                      />
+                    </td>
 
-                  <td className="py-2 px-2">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={idx === 0 || job.status === 'running'}
-                        onClick={() => onMoveJob(job.id, 'up')}
-                        aria-label="Move job up"
-                        className="p-1 rounded border border-[#2C313C] text-[#9AA3B2] hover:text-[#E8ECF2] hover:border-[#4B5568] disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowUp className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={idx === queue.length - 1 || job.status === 'running'}
-                        onClick={() => onMoveJob(job.id, 'down')}
-                        aria-label="Move job down"
-                        className="p-1 rounded border border-[#2C313C] text-[#9AA3B2] hover:text-[#E8ECF2] hover:border-[#4B5568] disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowDown className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </td>
-
-                  <td className="py-2 px-2.5">
-                    <div className="font-medium text-[#E8ECF2] truncate max-w-[320px]">
-                      {job.inputName}
-                    </div>
-                    <div className="font-mono text-[11px] text-[#6E7787] truncate max-w-[320px]">
-                      → {job.outputPath}
-                    </div>
-                    {job.errorMessage && (
-                      <div className="text-[11px] text-[#EF4444] mt-0.5">{job.errorMessage}</div>
-                    )}
-                  </td>
-
-                  <td className="py-2 px-2.5 font-mono text-[11px] text-[#CBD3DF]">
-                    {job.summary}
-                    {job.chunksTotal ? (
-                      <div className="text-[10px] text-[#6E7787] tabular-nums">
-                        Chunks: {job.chunksDone ?? 0}/{job.chunksTotal}
+                    <td className="py-2 px-2">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || job.status === 'running'}
+                          onClick={() => onMoveJob(job.id, 'up')}
+                          aria-label="Move job up"
+                          className="p-1 rounded border border-[#2C313C] text-[#9AA3B2] hover:text-[#E8ECF2] hover:border-[#4B5568] disabled:opacity-30 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === queue.length - 1 || job.status === 'running'}
+                          onClick={() => onMoveJob(job.id, 'down')}
+                          aria-label="Move job down"
+                          className="p-1 rounded border border-[#2C313C] text-[#9AA3B2] hover:text-[#E8ECF2] hover:border-[#4B5568] disabled:opacity-30 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                    ) : null}
-                  </td>
+                    </td>
 
-                  <td className="py-2 px-2.5">
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 h-1.5 bg-[#2A303C] rounded overflow-hidden">
-                        <div
-                          className="h-full bg-[#7AB7FF] transition-all duration-150"
-                          style={{ width: `${job.progress}%` }}
-                        />
+                    <td className="py-2 px-2.5">
+                      <div className="font-medium text-[#E8ECF2] truncate max-w-[320px]">
+                        {job.inputName}
                       </div>
-                      <span className="font-mono tabular-nums text-[11px] w-11 text-right text-[#CBD3DF]">
-                        {job.progress.toFixed(1)}%
-                      </span>
-                    </div>
-                    {job.status === 'running' && (
-                      <div className="font-mono tabular-nums text-[10px] text-[#8E98AA] mt-0.5 truncate max-w-[200px]">
-                        {job.currentStage ? `${job.currentStage} · ` : ''}
-                        {job.fps.toFixed(1)} fps · ETA {job.eta}
+                      <div className="font-mono text-[11px] text-[#6E7787] truncate max-w-[320px]">
+                        → {job.outputPath}
                       </div>
-                    )}
-                  </td>
+                      {job.errorMessage && (
+                        <div className="text-[11px] text-[#EF4444] mt-0.5">{job.errorMessage}</div>
+                      )}
+                    </td>
 
-                  <td className={`py-2 px-2.5 font-medium ${statusColor(job.status)}`}>
-                    {!job.enabled && job.status !== 'completed'
-                      ? t.statusSkipped
-                      : statusLabel(job.status)}
-                  </td>
+                    <td className="py-2 px-2.5 font-mono text-[11px] text-[#CBD3DF]">
+                      {job.summary}
+                      {job.chunksTotal ? (
+                        <div className="text-[10px] text-[#6E7787] tabular-nums">
+                          Chunks: {job.chunksDone ?? 0}/{job.chunksTotal}
+                        </div>
+                      ) : null}
+                    </td>
 
-                  <td className="py-2 px-2 text-center">
-                    <button
-                      type="button"
-                      disabled={job.status === 'running'}
-                      onClick={() => onRemoveJob(job.id)}
-                      aria-label="Remove job"
-                      className="p-1 text-[#9AA3B2] hover:text-[#EF4444] disabled:opacity-30 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </td>
-                </tr>
-              ))}
+                    <td className="py-2 px-2.5">
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 h-1.5 bg-[#2A303C] rounded overflow-hidden">
+                          <div
+                            className="h-full bg-[#7AB7FF] transition-all duration-150"
+                            style={{ width: `${job.progress}%` }}
+                          />
+                        </div>
+                        <span className="font-mono tabular-nums text-[11px] w-11 text-right text-[#CBD3DF]">
+                          {job.progress.toFixed(1)}%
+                        </span>
+                      </div>
+                      {job.status === 'running' && (
+                        <div className="font-mono tabular-nums text-[10px] text-[#8E98AA] mt-0.5 truncate max-w-[200px]">
+                          {job.currentStage ? `${job.currentStage} · ` : ''}
+                          {job.fps.toFixed(1)} fps · ETA {job.eta}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className={`py-2 px-2.5 font-medium ${statusColor(job.status)}`}>
+                      {!job.enabled && job.status !== 'completed'
+                        ? t.statusSkipped
+                        : statusLabel(job.status)}
+                    </td>
+
+                    <td className="py-2 px-2.5">
+                      <div className="flex items-center justify-end gap-1.5">
+                        {(canResume || canRequeue) && (
+                          <button
+                            type="button"
+                            onClick={() => onRetryJob(job.id)}
+                            title={canResume ? t.resumeEncoding : t.requeueJob || 'Retry'}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-[#18202D] text-[#7AB7FF] border border-[#2C3A50] hover:bg-[#202C3E] whitespace-nowrap cursor-pointer"
+                          >
+                            {canResume ? (
+                              <Play className="w-3 h-3 fill-current" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                            {canResume ? t.resumeEncoding : t.requeueJob || 'Retry'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={job.status === 'running'}
+                          onClick={() => onRemoveJob(job.id)}
+                          aria-label="Remove job"
+                          className="p-1 text-[#9AA3B2] hover:text-[#EF4444] disabled:opacity-30 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

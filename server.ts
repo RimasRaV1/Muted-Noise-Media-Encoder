@@ -618,6 +618,24 @@ app.delete('/api/queue/:id', (req: Request, res: Response) => {
   res.json({ queue: engine.queue });
 });
 
+app.post('/api/queue/:id/retry', (req: Request, res: Response) => {
+  const ok = engine.retryJob(String(req.params.id));
+  const autoStart = req.body?.autoStart !== false;
+  if (ok && autoStart && !engine.isRunning) {
+    void engine.startQueue();
+  }
+  res.json({ ok, queue: engine.queue });
+});
+
+app.post('/api/queue/retry-failed', (req: Request, res: Response) => {
+  const count = engine.retryFailedJobs(Boolean(req.body?.includeDisabled ?? true));
+  const autoStart = req.body?.autoStart !== false;
+  if (count > 0 && autoStart && !engine.isRunning) {
+    void engine.startQueue();
+  }
+  res.json({ ok: count > 0, count, queue: engine.queue });
+});
+
 app.post('/api/queue/clear-completed', (_req: Request, res: Response) => {
   engine.clearCompleted();
   res.json({ queue: engine.queue });

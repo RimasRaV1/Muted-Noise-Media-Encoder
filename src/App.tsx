@@ -40,6 +40,8 @@ import {
   probeLocalFile,
   readLocalPresetFile,
   removeLocalQueueJob,
+  retryLocalFailedQueue,
+  retryLocalQueueJob,
   runAutocropRequest,
   startLocalQueue,
   stopLocalQueue,
@@ -648,6 +650,16 @@ export default function App() {
     setQueue(nextQueue);
   }, []);
 
+  const handleRetryJob = useCallback(async (id: string) => {
+    const nextQueue = await retryLocalQueueJob(id, true);
+    setQueue(nextQueue);
+  }, []);
+
+  const handleRetryFailed = useCallback(async () => {
+    const nextQueue = await retryLocalFailedQueue(true);
+    setQueue(nextQueue);
+  }, []);
+
   const handleClearCompleted = useCallback(async () => {
     const nextQueue = await clearLocalCompletedQueue();
     setQueue(nextQueue);
@@ -658,10 +670,19 @@ export default function App() {
     setQueue(nextQueue);
   }, []);
 
+  const hasResumableJobs = useMemo(
+    () =>
+      !queue.some((j) => j.enabled && j.status === 'pending') &&
+      queue.some((j) => j.enabled && (j.status === 'paused' || j.status === 'error')),
+    [queue]
+  );
+
   const handleStartOrResume = useCallback(async () => {
     let currentQueue = queue;
     const hasRunnable = currentQueue.some(
-      (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
+      (j) =>
+        j.enabled &&
+        (j.status === 'pending' || j.status === 'paused' || j.status === 'error')
     );
     if (!hasRunnable && config.probe) {
       currentQueue = await addLocalQueueJob(config);
@@ -1345,6 +1366,8 @@ export default function App() {
               t={t}
               onToggleJob={handleToggleJob}
               onMoveJob={handleMoveJob}
+              onRetryJob={handleRetryJob}
+              onRetryFailed={handleRetryFailed}
               onRemoveJob={handleRemoveJob}
               onClearCompleted={handleClearCompleted}
               onClearAll={handleClearAll}
@@ -1413,6 +1436,7 @@ export default function App() {
         canAdd={Boolean(config.probe)}
         isRunning={isRunning}
         isPaused={isPaused}
+        hasResumableJobs={hasResumableJobs}
         activeJob={activeJob}
         queueCount={queue.length}
         power={power}

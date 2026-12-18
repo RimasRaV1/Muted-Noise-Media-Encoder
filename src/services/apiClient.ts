@@ -173,6 +173,26 @@ export async function removeLocalQueueJob(id: string): Promise<QueueJob[]> {
   return data.queue ?? [];
 }
 
+export async function retryLocalQueueJob(id: string, autoStart = true): Promise<QueueJob[]> {
+  const resp = await fetch(`/api/queue/${encodeURIComponent(id)}/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autoStart }),
+  });
+  const data = (await resp.json()) as { queue?: QueueJob[] };
+  return data.queue ?? [];
+}
+
+export async function retryLocalFailedQueue(autoStart = true): Promise<QueueJob[]> {
+  const resp = await fetch('/api/queue/retry-failed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autoStart, includeDisabled: true }),
+  });
+  const data = (await resp.json()) as { queue?: QueueJob[] };
+  return data.queue ?? [];
+}
+
 export async function clearLocalCompletedQueue(): Promise<QueueJob[]> {
   const resp = await fetch('/api/queue/clear-completed', { method: 'POST' });
   const data = (await resp.json()) as { queue?: QueueJob[] };

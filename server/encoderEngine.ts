@@ -1262,6 +1262,60 @@ export class EncoderEngine {
     this.broadcastQueue();
   }
 
+  public retryJob(id: string): boolean {
+    const job = this.queue.find((j) => j.id === id);
+    if (!job || job.status === 'running') return false;
+
+    const jobTempDir = getJobTempDir(job.id);
+    const hasCheckpoint =
+      isPathInsideDir(jobTempDir, TEMP_DIR) &&
+      fs.existsSync(path.join(jobTempDir, 'checkpoint.json'));
+    const canResumeCheckpoint =
+      (job.status === 'paused' || job.status === 'error') && hasCheckpoint;
+
+    job.enabled = true;
+    job.errorMessage = undefined;
+    job.activeTasks = [];
+
+    if (canResumeCheckpoint) {
+      job.status = 'paused';
+      job.currentStage = 'Ready to resume from checkpoint';
+      job.overallStage = 'Ready to resume from checkpoint';
+      this.appendLog(
+        'info',
+        'Recovery',
+        `Re-queued "${job.inputName}" to resume from saved checkpoint.`
+      );
+    } else {
+      job.status = 'pending';
+      job.progress = 0;
+      job.fps = 0;
+      job.speed = '0.0x';
+      job.eta = '--:--';
+      job.chunksDone = undefined;
+      job.chunksTotal = undefined;
+      job.currentStage = 'Queued';
+      job.overallStage = undefined;
+      this.appendLog('info', 'Queue', `Re-queued "${job.inputName}".`);
+    }
+
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+    return true;
+  }
+
+  public retryFailedJobs(includeDisabled = false): number {
+    let count = 0;
+    for (const job of this.queue) {
+      if (job.status !== 'error') continue;
+      if (!includeDisabled && !job.enabled) continue;
+      if (this.retryJob(job.id)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   public clearCompleted(): void {
     const removed = this.queue.filter((j) => j.status === 'completed' || j.status === 'cancelled');
     this.queue = this.queue.filter((j) => j.status !== 'completed' && j.status !== 'cancelled');
@@ -1394,22 +1448,36 @@ while ($true) { Start-Sleep -Seconds 30 }
     this.saveSessionToDisk(true);
     this.broadcastQueue();
 
+    // If there are no pending/paused jobs ready, automatically resume enabled failed jobs from their checkpoints
+    const hasPendingOrPaused = this.queue.some(
+      (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
+    );
+    if (!hasPendingOrPaused) {
+      this.retryFailedJobs(false);
+    }
+
     let completedNaturally = true;
     let anyJobSucceeded = false;
     let anyJobFailed = false;
     try {
-      for (const job of this.queue) {
-        if (!this.isRunning) {
-          completedNaturally = false;
-          break;
+      while (this.isRunning) {
+        let skippedChanged = false;
+        for (const j of this.queue) {
+          if (!j.enabled && j.status === 'pending') {
+            j.status = 'skipped';
+            skippedChanged = true;
+          }
         }
-        if (!job.enabled) {
-          if (job.status === 'pending') job.status = 'skipped';
+        if (skippedChanged) {
           this.saveSessionToDisk(true);
           this.broadcastQueue();
-          continue;
         }
-        if (job.status !== 'pending' && job.status !== 'paused') continue;
+
+        const job = this.queue.find(
+          (j) => j.enabled && (j.status === 'pending' || j.status === 'paused')
+        );
+        if (!job) break;
+
         await this.executeJob(job);
         const finalStatus = job.status as QueueJob['status'];
         if (finalStatus === 'completed') anyJobSucceeded = true;
