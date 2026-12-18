@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Url, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Listener, Manager, RunEvent, State, Url, WindowEvent};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -310,6 +310,41 @@ pub fn run() {
                         eprintln!("System tray unavailable on this desktop session: {}", err);
                     }
                 }
+            }
+
+            // Register event-based action listeners (works reliably from http://127.0.0.1:<port> via core:event:allow-emit)
+            {
+                let h_tray = app.handle().clone();
+                app.listen("app://action-minimize-tray", move |_| {
+                    if let Some(window) = h_tray.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                });
+
+                let h_min = app.handle().clone();
+                app.listen("app://action-minimize-taskbar", move |_| {
+                    if let Some(window) = h_min.get_webview_window("main") {
+                        let _ = window.minimize();
+                    }
+                });
+
+                let h_exit = app.handle().clone();
+                app.listen("app://action-shutdown-exit", move |_| {
+                    let state = h_exit.state::<SidecarState>();
+                    kill_sidecar(&state);
+                    h_exit.exit(0);
+                });
+
+                let h_status = app.handle().clone();
+                app.listen("app://action-tray-status", move |event| {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                        if let Some(tooltip) = val.get("tooltip").and_then(|v| v.as_str()) {
+                            if let Some(tray) = h_status.tray_by_id("main-tray") {
+                                let _ = tray.set_tooltip(Some(tooltip));
+                            }
+                        }
+                    }
+                });
             }
 
             // Wait briefly for the hidden backend sidecar, then point WebView2 to http://127.0.0.1:<free_port>

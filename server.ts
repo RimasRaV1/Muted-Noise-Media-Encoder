@@ -743,9 +743,24 @@ function triggerCleanShutdown(): void {
 }
 
 // Graceful shutdown endpoint invoked by Tauri desktop shell on user-confirmed exit
-app.post('/api/shutdown', (_req: Request, res: Response) => {
+app.post('/api/shutdown', async (_req: Request, res: Response) => {
+  if (!shuttingDown) {
+    shuttingDown = true;
+    try {
+      await engine.shutdownCleanly();
+    } catch {
+      // Proceed with shutdown even if cleanup threw
+    }
+  }
   res.json({ ok: true });
-  setTimeout(() => triggerCleanShutdown(), 60).unref();
+  setTimeout(() => {
+    if (activeServer) {
+      activeServer.close(() => process.exit(0));
+    } else {
+      process.exit(0);
+    }
+    setTimeout(() => process.exit(0), 1000).unref();
+  }, 80).unref();
 });
 
 function isPortAvailable(port: number, host: string): Promise<boolean> {

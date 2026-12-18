@@ -15,10 +15,19 @@ declare global {
     __TAURI__?: {
       core?: { invoke?: TauriInvoke };
       event?: {
+        emit?: (event: string, payload?: unknown) => Promise<void>;
         listen?: <T = unknown>(
           event: string,
           handler: (event: { payload: T }) => void
         ) => Promise<UnlistenFn>;
+      };
+      window?: {
+        getCurrentWindow?: () => {
+          hide?: () => Promise<void>;
+          minimize?: () => Promise<void>;
+          close?: () => Promise<void>;
+          destroy?: () => Promise<void>;
+        };
       };
     };
   }
@@ -32,37 +41,107 @@ export function isTauriRuntime(): boolean {
 async function invokeTauri<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>
-): Promise<T | null> {
-  if (typeof window === 'undefined') return null;
+): Promise<{ ok: boolean; value: T | null }> {
+  if (typeof window === 'undefined') return { ok: false, value: null };
   const invoker = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
-  if (!invoker) return null;
+  if (!invoker) return { ok: false, value: null };
   try {
-    return await invoker<T>(cmd, args);
+    const value = await invoker<T>(cmd, args);
+    return { ok: true, value };
   } catch {
-    return null;
+    return { ok: false, value: null };
+  }
+}
+
+async function emitTauriEvent(eventName: string, payload?: unknown): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const emitFn = window.__TAURI__?.event?.emit;
+  if (!emitFn) return false;
+  try {
+    await emitFn(eventName, payload);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 export async function tauriMinimizeToTray(): Promise<void> {
+  // 1) Primary: core event bridge (authorized via core:event:allow-emit on remote localhost URL)
+  const emitted = await emitTauriEvent('app://action-minimize-tray');
+  if (emitted) return;
+
+  // 2) Fallback: core window API (authorized via core:window:allow-hide)
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win?.hide) {
+      await win.hide();
+      return;
+    }
+  } catch {
+    // fall through
+  }
+
+  // 3) Fallback: direct custom command invoke
   await invokeTauri('minimize_to_tray');
 }
 
 export async function tauriMinimizeToTaskbar(): Promise<void> {
+  // 1) Primary: core event bridge
+  const emitted = await emitTauriEvent('app://action-minimize-taskbar');
+  if (emitted) return;
+
+  // 2) Fallback: core window API (authorized via core:window:allow-minimize)
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win?.minimize) {
+      await win.minimize();
+      return;
+    }
+  } catch {
+    // fall through
+  }
+
+  // 3) Fallback: direct custom command invoke
   await invokeTauri('minimize_to_taskbar');
 }
 
 export async function tauriShutdownAndExit(): Promise<void> {
-  // Ask backend to stop active FFmpeg/Tritium workers & save checkpoints first
+  // 1) Ask backend to safely pause active workers & flush checkpoint.json + session.json (bounded timeout)
   try {
-    await fetch('/api/shutdown', { method: 'POST' });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3000);
+    try {
+      await fetch('/api/shutdown', { method: 'POST', signal: controller.signal });
+    } finally {
+      window.clearTimeout(timer);
+    }
   } catch {
-    // ignore if backend already exited
+    // ignore if backend already exited or timed out
   }
-  await invokeTauri('shutdown_and_exit');
+
+  // 2) Primary: core event bridge -> Rust kill_sidecar() + app.exit(0)
+  const emitted = await emitTauriEvent('app://action-shutdown-exit');
+  if (emitted) return;
+
+  // 3) Fallback: direct custom command invoke
+  const invoked = await invokeTauri('shutdown_and_exit');
+  if (invoked.ok) return;
+
+  // 4) Last resort: destroy the WebView window directly (authorized via core:window:allow-destroy)
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win?.destroy) {
+      await win.destroy();
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export async function tauriUpdateTrayStatus(tooltip: string, isEncoding: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
+  const emitted = await emitTauriEvent('app://action-tray-status', { tooltip, isEncoding });
+  if (emitted) return;
   await invokeTauri('update_tray_status', { tooltip, isEncoding });
 }
 

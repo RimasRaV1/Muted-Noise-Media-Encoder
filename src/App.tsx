@@ -1461,11 +1461,10 @@ export default function App() {
         t={t}
         onStopAndExit={() => {
           setShowCloseModal(false);
-          if (isRunning) {
-            void handleStop();
-          }
           if (isDesktopApp) {
             void tauriShutdownAndExit();
+          } else if (isRunning) {
+            void handleStop();
           }
         }}
         onMinimizeToTray={() => {
