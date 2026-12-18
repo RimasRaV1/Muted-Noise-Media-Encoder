@@ -6,8 +6,11 @@ import type {
 } from '../../types/encoder.ts';
 import {
   computePlannedDimensions,
+  computeTargetBitrateBudget,
   formatDuration,
   formatFileSize,
+  getEffectiveRateControlMode,
+  getVideoPasses,
 } from '../../utils/encoderMath.ts';
 
 interface FilesTabProps {
@@ -53,19 +56,33 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   const videoCodecSummary = useMemo(() => {
     const v = config.video;
     if (v.codec === 'none') return t.videoCodecNone || 'None (Audio Only)';
+    const isTargetSize = getEffectiveRateControlMode(config) === 'target_size';
+    const budget = isTargetSize ? computeTargetBitrateBudget(config) : null;
+    const passes = getVideoPasses(config);
+    const vbrSuffix = isTargetSize
+      ? budget
+        ? `VBR ${budget.videoBitrateKbps}k · ${passes}-Pass · Target ${formatFileSize(budget.targetBytes)}`
+        : `Target Size VBR · ${passes}-Pass`
+      : null;
+
     if (v.codec === 'svt_av1_tritium') {
+      const rateText = vbrSuffix ?? `CRF ${v.tritium.crf}`;
       const segText = v.segmentation?.enabled
-        ? `Preset ${v.tritium.preset} · CRF ${v.tritium.crf} · ${v.segmentation.workers}w (~${v.segmentation.chunkDurationSec}s seg)`
-        : `Direct · Preset ${v.tritium.preset} · CRF ${v.tritium.crf}`;
+        ? `Preset ${v.tritium.preset} · ${rateText} · ${v.segmentation.workers}w (~${v.segmentation.chunkDurationSec}s seg)`
+        : `Direct · Preset ${v.tritium.preset} · ${rateText}`;
       return `SVT-AV1-Tritium · ${segText}`;
     }
-    if (v.codec === 'libx265') return `H.265 (libx265) · 10-bit · ${v.x265.preset} · CRF ${v.x265.crf}`;
-    if (v.codec === 'libx264') return `H.264 (libx264) · ${v.x264.preset} · CRF ${v.x264.crf}`;
-    if (v.codec === 'libvpx_vp9') return `VP9 (libvpx-vp9) · CRF ${v.vp9.crf} · ${v.vp9.passes}-pass`;
-    if (v.codec === 'libsvtav1') return `SVT-AV1 (FFmpeg) · Preset ${v.libsvtav1.preset} · CRF ${v.libsvtav1.crf}`;
+    if (v.codec === 'libx265')
+      return `H.265 (libx265) · 10-bit · ${v.x265.preset} · ${vbrSuffix ?? `CRF ${v.x265.crf}`}`;
+    if (v.codec === 'libx264')
+      return `H.264 (libx264) · ${v.x264.preset} · ${vbrSuffix ?? `CRF ${v.x264.crf}`}`;
+    if (v.codec === 'libvpx_vp9')
+      return `VP9 (libvpx-vp9) · ${vbrSuffix ?? `CRF ${v.vp9.crf} · ${v.vp9.passes}-pass`}`;
+    if (v.codec === 'libsvtav1')
+      return `SVT-AV1 (FFmpeg) · Preset ${v.libsvtav1.preset} · ${vbrSuffix ?? `CRF ${v.libsvtav1.crf}`}`;
     if (v.codec === 'prores_ks') return `ProRes 422 HQ (10-bit)`;
     return 'Copy (Passthrough)';
-  }, [config.video, t.videoCodecNone]);
+  }, [config, t.videoCodecNone]);
 
   const audioPlannedSummary = useMemo(() => {
     const enabled = config.audioTracks.filter((a) => a.enabled);

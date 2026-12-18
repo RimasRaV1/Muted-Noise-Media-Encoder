@@ -432,6 +432,13 @@ export function createDefaultEncoderConfig(probe: MediaProbeInfo | null = null):
     probe,
     video: {
       codec: isAudioOnly ? 'none' : 'svt_av1_tritium',
+      rateControlMode: 'crf',
+      targetSize: {
+        mode: 'fixed',
+        value: 4,
+        unit: 'GB',
+        percent: 50,
+      },
       tritium: {
         ...TRITIUM_TEMPLATES.good_quality,
         varianceBoostCurve: isHdr ? 3 : 0,

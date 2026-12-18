@@ -81,7 +81,19 @@ export type FlipMode = 'none' | 'horizontal' | 'vertical' | 'both';
 export type RotateMode = 'none' | '90cw' | '90ccw' | '180';
 export type ResizePreset = 'original' | '4k' | '1440p' | '1080p' | '720p' | '480p' | 'custom';
 
-export type PostQueueAction = 'none' | 'sleep' | 'shutdown';
+export type PostQueueAction = 'none' | 'sleep' | 'hibernate' | 'shutdown';
+export type OversizedAction = 'warn' | 'pause' | 'pause_hibernate';
+export type RateControlMode = 'crf' | 'target_size';
+export type TargetSizeMode = 'fixed' | 'percent';
+export type TargetSizeUnit = 'MB' | 'GB';
+export type OversizedState = 'normal' | 'warning' | 'oversized';
+
+export interface TargetSizeConfig {
+  mode: TargetSizeMode;
+  value: number;
+  unit: TargetSizeUnit;
+  percent: number;
+}
 
 export interface AudioTrackProbe {
   streamIndex: number;
@@ -237,6 +249,8 @@ export interface FfmpegCodecSettings {
 
 export interface VideoConfig {
   codec: VideoCodec;
+  rateControlMode?: RateControlMode;
+  targetSize?: TargetSizeConfig;
   tritium: TritiumSettings;
   segmentation: SegmentationSettings;
   x265: FfmpegCodecSettings;
@@ -358,6 +372,13 @@ export interface QueueJob {
   activeTasks?: ActiveTaskProgress[];
   chunksDone?: number;
   chunksTotal?: number;
+  estimatedSizeBytes?: number;
+  currentEncodedBytes?: number;
+  avgBitrateKbps?: number;
+  targetSizeBytes?: number;
+  oversizedState?: OversizedState;
+  oversizedReason?: string;
+  oversizedActionTriggered?: boolean;
   errorMessage?: string;
 }
 

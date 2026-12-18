@@ -1,5 +1,14 @@
 import React, { useMemo } from 'react';
-import { Layers, RotateCcw, ShieldCheck, Terminal, Volume2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Gauge,
+  HardDrive,
+  Layers,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
+  Volume2,
+} from 'lucide-react';
 import {
   COMMUNITY_CODEC_DEFAULTS,
   TRITIUM_TEMPLATES,
@@ -7,13 +16,24 @@ import {
 import type {
   EncoderConfig,
   FfmpegCodecSettings,
+  RateControlMode,
   SegmentationSettings,
+  TargetSizeConfig,
+  TargetSizeUnit,
   TritiumSettings,
   TritiumTemplate,
   VideoCodec,
   VideoConfig,
 } from '../../types/encoder.ts';
-import { buildCliPreview } from '../../utils/encoderMath.ts';
+import {
+  buildCliPreview,
+  codecSupportsTargetSize,
+  computeTargetBitrateBudget,
+  formatFileSize,
+  getEffectiveRateControlMode,
+  getTargetSizeConfig,
+  getVideoPasses,
+} from '../../utils/encoderMath.ts';
 
 interface VideoTabProps {
   config: EncoderConfig;
@@ -156,6 +176,43 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
         (config.probe.hdr.hasHdr10Plus && config.hdr.preserveHdr10PlusJson))
   );
 
+  const supportsTargetSize = codecSupportsTargetSize(video.codec);
+  const rateControlMode: RateControlMode = getEffectiveRateControlMode(config);
+  const isTargetSizeMode = rateControlMode === 'target_size';
+  const targetSizeCfg: TargetSizeConfig = getTargetSizeConfig(config);
+  const targetBudget = useMemo(
+    () => (isTargetSizeMode ? computeTargetBitrateBudget(config) : null),
+    [config, isTargetSizeMode]
+  );
+  const currentPasses: 1 | 2 = getVideoPasses(config);
+
+  const handleRateControlChange = (nextMode: RateControlMode) => {
+    onVideoChange({
+      ...video,
+      rateControlMode: nextMode,
+      targetSize: video.targetSize ?? targetSizeCfg,
+    });
+  };
+
+  const updateTargetSize = (patch: Partial<TargetSizeConfig>) => {
+    onVideoChange({
+      ...video,
+      rateControlMode: 'target_size',
+      targetSize: {
+        ...targetSizeCfg,
+        ...patch,
+      },
+    });
+  };
+
+  const handleActivePassesChange = (passes: 1 | 2) => {
+    if (video.codec === 'svt_av1_tritium') {
+      updateTritium({ passes });
+    } else if (activeFfmpegKey) {
+      updateFfmpegCodec({ passes });
+    }
+  };
+
   const estimatedSegments = useMemo(() => {
     const dur = config.probe?.durationSec ?? 0;
     if (!dur || !segmentation.chunkDurationSec) return null;
@@ -224,6 +281,257 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
         )}
       </div>
 
+      {/* Rate Control Mode & Target File Size Strategy */}
+      {supportsTargetSize && (
+        <div className="border border-[#262B35] rounded-md p-3 bg-[#15181E] flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-3.5 h-3.5 text-[#7AB7FF]" />
+              <span className="text-xs font-semibold text-[#E8ECF2]">{t.rateControlLabel}</span>
+            </div>
+            <div className="inline-flex items-center rounded-md border border-[#2C3442] bg-[#101318] p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => handleRateControlChange('crf')}
+                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
+                  !isTargetSizeMode
+                    ? 'bg-[#1D2738] text-[#7AB7FF] border border-[#2F4668]'
+                    : 'text-[#9AA3B2] hover:text-[#E8ECF2] border border-transparent'
+                }`}
+              >
+                {t.rateControlCrf}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleRateControlChange('target_size')}
+                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
+                  isTargetSizeMode
+                    ? 'bg-[#1D2738] text-[#7AB7FF] border border-[#2F4668]'
+                    : 'text-[#9AA3B2] hover:text-[#E8ECF2] border border-transparent'
+                }`}
+              >
+                {t.rateControlTargetSize}
+              </button>
+            </div>
+          </div>
+
+          {isTargetSizeMode && (
+            <div className="flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-end gap-2.5">
+                {/* Mode: Fixed MB/GB vs % of Source */}
+                <div className="mn-field w-[155px]">
+                  <label className="mn-field-label mn-field-label-surface">
+                    {t.targetSizeLabel}
+                  </label>
+                  <select
+                    className="mn-input mn-select text-xs"
+                    value={targetSizeCfg.mode}
+                    onChange={(e) =>
+                      updateTargetSize({
+                        mode: e.target.value === 'percent' ? 'percent' : 'fixed',
+                      })
+                    }
+                  >
+                    <option value="fixed">{t.targetSizeModeFixed}</option>
+                    <option value="percent" disabled={!config.probe}>
+                      {t.targetSizeModePercent}
+                    </option>
+                  </select>
+                </div>
+
+                {targetSizeCfg.mode === 'fixed' ? (
+                  <>
+                    <div className="mn-field w-[110px]">
+                      <label className="mn-field-label mn-field-label-surface">
+                        {targetSizeCfg.unit}
+                      </label>
+                      <input
+                        type="number"
+                        min={targetSizeCfg.unit === 'GB' ? 0.1 : 10}
+                        step={targetSizeCfg.unit === 'GB' ? 0.1 : 50}
+                        className="mn-input font-mono tabular-nums"
+                        value={targetSizeCfg.value}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v > 0) {
+                            updateTargetSize({ value: Math.round(v * 100) / 100 });
+                          }
+                        }}
+                      />
+                    </div>
+                    <div className="mn-field w-[84px]">
+                      <label className="mn-field-label mn-field-label-surface">
+                        {t.targetSizeUnitLabel}
+                      </label>
+                      <select
+                        className="mn-input mn-select font-mono"
+                        value={targetSizeCfg.unit}
+                        onChange={(e) =>
+                          updateTargetSize({ unit: e.target.value as TargetSizeUnit })
+                        }
+                      >
+                        <option value="MB">MB</option>
+                        <option value="GB">GB</option>
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <div className="mn-field w-[120px]">
+                    <label className="mn-field-label mn-field-label-surface">
+                      % {t.targetSizeOfSource}
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={95}
+                      step={5}
+                      className="mn-input font-mono tabular-nums"
+                      value={targetSizeCfg.percent}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          updateTargetSize({ percent: Math.min(95, Math.max(5, Math.round(v))) });
+                        }
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* 1-Pass / 2-Pass VBR */}
+                <div className="mn-field w-[115px]">
+                  <label className="mn-field-label mn-field-label-surface">{t.passesLabel}</label>
+                  <select
+                    className="mn-input mn-select font-mono"
+                    value={currentPasses}
+                    onChange={(e) => handleActivePassesChange(Number(e.target.value) === 2 ? 2 : 1)}
+                  >
+                    <option value={1}>1-Pass VBR</option>
+                    <option value={2}>2-Pass VBR</option>
+                  </select>
+                </div>
+
+                {/* Quick Presets */}
+                <div className="flex flex-wrap items-center gap-1 ml-auto">
+                  <span className="text-[11px] text-[#8E98AA] mr-1">{t.targetSizePresetsLabel}:</span>
+                  {[25, 50, 70].map((pct) => {
+                    const active =
+                      targetSizeCfg.mode === 'percent' && targetSizeCfg.percent === pct;
+                    return (
+                      <button
+                        key={`pct-${pct}`}
+                        type="button"
+                        disabled={!config.probe}
+                        onClick={() => updateTargetSize({ mode: 'percent', percent: pct })}
+                        className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums transition-colors disabled:opacity-35 cursor-pointer ${
+                          active
+                            ? 'bg-[#1D2738] text-[#7AB7FF] border border-[#2F4668] font-medium'
+                            : 'bg-[#101319] text-[#CBD3DF] border border-[#262D3A] hover:border-[#3D4B63]'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                  {(
+                    [
+                      { label: '700 MB', value: 700, unit: 'MB' as TargetSizeUnit },
+                      { label: '2 GB', value: 2, unit: 'GB' as TargetSizeUnit },
+                      { label: '4.7 GB', value: 4.7, unit: 'GB' as TargetSizeUnit },
+                      { label: '8 GB', value: 8, unit: 'GB' as TargetSizeUnit },
+                    ] as const
+                  ).map((preset) => {
+                    const active =
+                      targetSizeCfg.mode === 'fixed' &&
+                      targetSizeCfg.unit === preset.unit &&
+                      Math.abs(targetSizeCfg.value - preset.value) < 0.01;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          updateTargetSize({
+                            mode: 'fixed',
+                            value: preset.value,
+                            unit: preset.unit,
+                          })
+                        }
+                        className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#1D2738] text-[#7AB7FF] border border-[#2F4668] font-medium'
+                            : 'bg-[#101319] text-[#CBD3DF] border border-[#262D3A] hover:border-[#3D4B63]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live Bitrate Budget Breakdown Strip */}
+              {targetBudget ? (
+                <div
+                  className={`rounded-md border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                    targetBudget.exceedsAudioBudget
+                      ? 'bg-[#261816] border-[#662D2A] text-[#F87171]'
+                      : 'bg-[#101319] border-[#242B37] text-[#CBD3DF]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 text-[#E8ECF2] font-semibold">
+                      <HardDrive className="w-3.5 h-3.5 text-[#7AB7FF]" />
+                      {formatFileSize(targetBudget.targetBytes)}
+                      {targetBudget.percentOfSource !== null && (
+                        <span className="text-[11px] font-normal text-[#8E98AA]">
+                          ({targetBudget.percentOfSource}% {t.targetSizeOfSource})
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[#566074]">→</span>
+                    <span>
+                      <span className="text-[#8E98AA]">{t.targetSizeBudgetVideo}: </span>
+                      <strong className="text-[#7AB7FF]">
+                        {targetBudget.videoBitrateKbps.toLocaleString('en-US')} kb/s
+                      </strong>
+                      <span className="text-[#8E98AA] ml-1">
+                        ({formatFileSize(targetBudget.videoBytes)})
+                      </span>
+                    </span>
+                    <span className="text-[#566074]">+</span>
+                    <span>
+                      <span className="text-[#8E98AA]">{t.targetSizeBudgetAudio}: </span>
+                      <span className="text-[#34D399]">
+                        {targetBudget.audioBitrateKbps.toLocaleString('en-US')} kb/s
+                      </span>
+                      <span className="text-[#8E98AA] ml-1">
+                        ({formatFileSize(targetBudget.audioBytes)})
+                      </span>
+                    </span>
+                    <span className="text-[#566074]">+</span>
+                    <span>
+                      <span className="text-[#8E98AA]">{t.targetSizeBudgetOverhead}: </span>
+                      <span>
+                        {formatFileSize(targetBudget.overheadBytes + targetBudget.subtitleBytes)}
+                      </span>
+                    </span>
+                  </div>
+                  {targetBudget.exceedsAudioBudget && (
+                    <div className="inline-flex items-center gap-1.5 text-[11px] text-[#FBBF24]">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{t.targetSizeAudioExceeds}</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-md border border-[#242B37] bg-[#101319] px-3 py-2 text-[11px] text-[#8E98AA]">
+                  {t.targetSizeLoadFileHint}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {video.codec === 'none' && (
         <div className="border border-[#262B35] rounded-md p-3.5 bg-[#15181E] flex items-start gap-2.5 text-xs text-[#CBD3DF]">
           <Volume2 className="w-4 h-4 text-[#7AB7FF] shrink-0 mt-0.5" />
@@ -288,12 +596,13 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                 />
               </div>
 
-              <div className="mn-field">
+              <div className={`mn-field ${isTargetSizeMode ? 'opacity-45' : ''}`}>
                 <label className="mn-field-label mn-field-label-surface">{t.crfLabel}</label>
                 <input
                   type="number"
                   min={1}
                   max={63}
+                  disabled={isTargetSizeMode}
                   className="mn-input font-mono tabular-nums"
                   value={video.tritium.crf}
                   onChange={(e) =>
@@ -687,12 +996,13 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
             </div>
 
             {activeFfmpegKey !== 'prores' && (
-              <div className="mn-field">
+              <div className={`mn-field ${isTargetSizeMode ? 'opacity-45' : ''}`}>
                 <label className="mn-field-label mn-field-label-surface">{t.crfLabel}</label>
                 <input
                   type="number"
                   min={0}
                   max={63}
+                  disabled={isTargetSizeMode}
                   className="mn-input font-mono tabular-nums"
                   value={video[activeFfmpegKey].crf}
                   onChange={(e) =>

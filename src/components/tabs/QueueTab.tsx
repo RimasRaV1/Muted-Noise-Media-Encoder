@@ -1,11 +1,22 @@
 import React from 'react';
-import { ArrowDown, ArrowUp, ListVideo, Play, RotateCcw, Trash2 } from 'lucide-react';
-import type { JobStatus, QueueJob } from '../../types/encoder.ts';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ListVideo,
+  Play,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import type { JobStatus, OversizedAction, QueueJob } from '../../types/encoder.ts';
+import { formatFileSize } from '../../utils/encoderMath.ts';
 
 interface QueueTabProps {
   queue: QueueJob[];
   isRunning: boolean;
+  oversizedAction: OversizedAction;
   t: Record<string, string>;
+  onOversizedActionChange: (action: OversizedAction) => void;
   onToggleJob: (id: string) => void;
   onMoveJob: (id: string, direction: 'up' | 'down') => void;
   onRetryJob: (id: string) => void;
@@ -18,7 +29,9 @@ interface QueueTabProps {
 export const QueueTab: React.FC<QueueTabProps> = ({
   queue,
   isRunning,
+  oversizedAction,
   t,
+  onOversizedActionChange,
   onToggleJob,
   onMoveJob,
   onRetryJob,
@@ -74,7 +87,22 @@ export const QueueTab: React.FC<QueueTabProps> = ({
           <p className="text-xs text-[#9AA3B2] mt-0.5">{t.queueHint}</p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 text-xs text-[#9AA3B2]">
+            <span className="whitespace-nowrap">{t.oversizedGuardLabel || 'If oversized:'}</span>
+            <select
+              aria-label={t.oversizedGuardLabel || 'If oversized:'}
+              value={oversizedAction}
+              onChange={(e) => onOversizedActionChange(e.target.value as OversizedAction)}
+              className="bg-[#171B22] border border-[#323845] rounded px-2 py-1 text-xs text-[#E8ECF2] outline-none focus:border-[#7AB7FF]"
+            >
+              <option value="warn">{t.oversizedWarn || 'Warn Only'}</option>
+              <option value="pause">{t.oversizedPause || 'Pause'}</option>
+              <option value="pause_hibernate">
+                {t.oversizedPauseHibernate || 'Pause & Hibernate'}
+              </option>
+            </select>
+          </div>
           {failedCount > 0 && (
             <button
               type="button"
@@ -195,7 +223,13 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                       <div className="flex items-center gap-2">
                         <div className="flex-1 h-1.5 bg-[#2A303C] rounded overflow-hidden">
                           <div
-                            className="h-full bg-[#7AB7FF] transition-all duration-150"
+                            className={`h-full transition-all duration-150 ${
+                              job.oversizedState === 'oversized'
+                                ? 'bg-[#EF4444]'
+                                : job.oversizedState === 'warning'
+                                  ? 'bg-[#F59E0B]'
+                                  : 'bg-[#7AB7FF]'
+                            }`}
                             style={{ width: `${job.progress}%` }}
                           />
                         </div>
@@ -204,9 +238,32 @@ export const QueueTab: React.FC<QueueTabProps> = ({
                         </span>
                       </div>
                       {job.status === 'running' && (
-                        <div className="font-mono tabular-nums text-[10px] text-[#8E98AA] mt-0.5 truncate max-w-[200px]">
+                        <div className="font-mono tabular-nums text-[10px] text-[#8E98AA] mt-0.5 truncate max-w-[230px]">
                           {job.currentStage ? `${job.currentStage} · ` : ''}
                           {job.fps.toFixed(1)} fps · ETA {job.eta}
+                        </div>
+                      )}
+                      {typeof job.estimatedSizeBytes === 'number' && job.estimatedSizeBytes > 0 && (
+                        <div
+                          title={job.oversizedReason || undefined}
+                          className={`font-mono tabular-nums text-[10px] mt-0.5 flex items-center gap-1.5 truncate max-w-[240px] ${
+                            job.oversizedState === 'oversized'
+                              ? 'text-[#EF4444] font-semibold'
+                              : job.oversizedState === 'warning'
+                                ? 'text-[#F59E0B] font-medium'
+                                : 'text-[#9AA3B2]'
+                          }`}
+                        >
+                          {(job.oversizedState === 'oversized' ||
+                            job.oversizedState === 'warning') && (
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>
+                            {t.estSizePrefix || 'Est.'} {formatFileSize(job.estimatedSizeBytes)}
+                            {job.avgBitrateKbps && job.avgBitrateKbps > 0
+                              ? ` (${job.avgBitrateKbps.toLocaleString('en-US')} kb/s)`
+                              : ''}
+                          </span>
                         </div>
                       )}
                     </td>

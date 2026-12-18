@@ -36,6 +36,7 @@ import {
   installLocalTool,
   locateLocalFile,
   moveLocalQueueJob,
+  pauseAndHibernateLocalQueue,
   pauseLocalQueue,
   probeLocalFile,
   readLocalPresetFile,
@@ -48,6 +49,7 @@ import {
   toggleLocalQueueJob,
   triggerLocalPowerAction,
   updateLocalPowerConfig,
+  updateLocalQueueSettings,
 } from './services/apiClient.ts';
 import type {
   ActiveTab,
@@ -58,6 +60,7 @@ import type {
   Language,
   LogEntry,
   LogLevel,
+  OversizedAction,
   PostQueueAction,
   PowerConfig,
   QueueJob,
@@ -112,6 +115,7 @@ export default function App() {
   const [queue, setQueue] = useState<QueueJob[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [oversizedAction, setOversizedAction] = useState<OversizedAction>('warn');
 
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [toolsChecking, setToolsChecking] = useState(false);
@@ -313,11 +317,13 @@ export default function App() {
           queue?: QueueJob[];
           isRunning?: boolean;
           isPaused?: boolean;
+          oversizedAction?: OversizedAction;
           logs?: LogEntry[];
         };
         if (data.queue) setQueue(data.queue);
         if (typeof data.isRunning === 'boolean') setIsRunning(data.isRunning);
         if (typeof data.isPaused === 'boolean') setIsPaused(data.isPaused);
+        if (data.oversizedAction) setOversizedAction(data.oversizedAction);
         if (data.logs && data.logs.length > 0) setLogs(data.logs);
       });
       es.addEventListener('queue', (evt) => {
@@ -325,10 +331,12 @@ export default function App() {
           queue: QueueJob[];
           isRunning: boolean;
           isPaused: boolean;
+          oversizedAction?: OversizedAction;
         };
         setQueue(data.queue);
         setIsRunning(data.isRunning);
         setIsPaused(data.isPaused);
+        if (data.oversizedAction) setOversizedAction(data.oversizedAction);
       });
       es.addEventListener('log', (evt) => {
         const entry = JSON.parse((evt as MessageEvent).data) as LogEntry;
@@ -694,6 +702,20 @@ export default function App() {
   const handlePause = useCallback(async () => {
     await pauseLocalQueue();
   }, []);
+
+  const handlePauseAndHibernate = useCallback(async () => {
+    await pauseAndHibernateLocalQueue();
+  }, []);
+
+  const handleOversizedActionChange = useCallback(
+    (action: OversizedAction) => {
+      setOversizedAction(action);
+      if (backendAvailable) {
+        void updateLocalQueueSettings(action);
+      }
+    },
+    [backendAvailable]
+  );
 
   const handleStop = useCallback(async () => {
     setIsRunning(false);
@@ -1363,7 +1385,9 @@ export default function App() {
             <QueueTab
               queue={queue}
               isRunning={isRunning}
+              oversizedAction={oversizedAction}
               t={t}
+              onOversizedActionChange={handleOversizedActionChange}
               onToggleJob={handleToggleJob}
               onMoveJob={handleMoveJob}
               onRetryJob={handleRetryJob}
@@ -1445,13 +1469,22 @@ export default function App() {
         t={t}
         onStartOrResume={handleStartOrResume}
         onPause={handlePause}
+        onPauseAndHibernate={handlePauseAndHibernate}
         onStop={handleStop}
         onAddToQueue={handleAddToQueue}
         onPowerChange={handlePowerChange}
         onCancelCountdown={() => {
           setCountdownSeconds(null);
           setCountdownAction('none');
-          appendLog('info', 'Power', 'Post-queue power action cancelled by user.');
+          appendLog('info', 'Power', 'System power action cancelled by user.');
+        }}
+        onExecuteCountdownNow={() => {
+          const actionToRun = countdownAction;
+          setCountdownSeconds(null);
+          setCountdownAction('none');
+          if (actionToRun !== 'none') {
+            void triggerLocalPowerAction(actionToRun);
+          }
         }}
       />
       <CloseConfirmModal

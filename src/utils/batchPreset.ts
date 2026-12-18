@@ -242,6 +242,10 @@ export function createBatchPresetFromConfig(
         vp9: { ...config.video.vp9 },
         libsvtav1: { ...config.video.libsvtav1 },
         prores: { ...config.video.prores },
+        rateControlMode: config.video.rateControlMode === 'target_size' ? 'target_size' : 'crf',
+        targetSize: config.video.targetSize
+          ? { ...config.video.targetSize }
+          : { mode: 'fixed', value: 4, unit: 'GB', percent: 50 },
       },
       hdr: {
         ...config.hdr,
@@ -426,6 +430,16 @@ export function parseBatchPresetJson(
       container,
       video: {
         codec: videoCodec,
+        rateControlMode: rawVideo.rateControlMode === 'target_size' ? 'target_size' : 'crf',
+        targetSize: (() => {
+          const ts = isRecord(rawVideo.targetSize) ? rawVideo.targetSize : {};
+          return {
+            mode: (ts.mode === 'percent' ? 'percent' : 'fixed') as 'fixed' | 'percent',
+            value: clampNumber(ts.value, 1, 100000, 4),
+            unit: (ts.unit === 'MB' ? 'MB' : 'GB') as 'MB' | 'GB',
+            percent: clampNumber(ts.percent, 5, 95, 50),
+          };
+        })(),
         tritium: {
           ...TRITIUM_TEMPLATES.good_quality,
           template:

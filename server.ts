@@ -21,6 +21,7 @@ import {
 import type {
   DeinterlaceMode,
   EncoderConfig,
+  OversizedAction,
   PostQueueAction,
   ToolId,
 } from './src/types/encoder.ts';
@@ -474,6 +475,7 @@ app.get('/api/events', (req: Request, res: Response) => {
       queue: engine.queue,
       isRunning: engine.isRunning,
       isPaused: engine.isPaused,
+      oversizedAction: engine.oversizedAction,
       logs: engine.logs.slice(-150),
     })}\n\n`
   );
@@ -585,6 +587,7 @@ app.get('/api/queue', (_req: Request, res: Response) => {
     queue: engine.queue,
     isRunning: engine.isRunning,
     isPaused: engine.isPaused,
+    oversizedAction: engine.oversizedAction,
   });
 });
 
@@ -656,13 +659,27 @@ app.post('/api/queue/pause', async (_req: Request, res: Response) => {
   res.json({ ok: true, queue: engine.queue });
 });
 
+app.post('/api/queue/pause-hibernate', async (_req: Request, res: Response) => {
+  await engine.pauseAndHibernate();
+  res.json({ ok: true, queue: engine.queue });
+});
+
+const VALID_OVERSIZED_ACTIONS = new Set<OversizedAction>(['warn', 'pause', 'pause_hibernate']);
+
+app.post('/api/queue/settings', (req: Request, res: Response) => {
+  const raw = req.body?.oversizedAction as OversizedAction;
+  const oversizedAction: OversizedAction = VALID_OVERSIZED_ACTIONS.has(raw) ? raw : 'warn';
+  engine.setOversizedAction(oversizedAction);
+  res.json({ ok: true, oversizedAction: engine.oversizedAction });
+});
+
 app.post('/api/queue/stop', async (_req: Request, res: Response) => {
   await engine.stopQueue();
   res.json({ ok: true, queue: engine.queue });
 });
 
 // Power management
-const VALID_POWER_ACTIONS = new Set<PostQueueAction>(['none', 'sleep', 'shutdown']);
+const VALID_POWER_ACTIONS = new Set<PostQueueAction>(['none', 'sleep', 'hibernate', 'shutdown']);
 
 app.post('/api/power/config', (req: Request, res: Response) => {
   const preventSleep = Boolean(req.body?.preventSleep);

@@ -8,6 +8,11 @@ import {
   buildTritiumParamsArgs,
   buildVideoFilterChain,
   computePlannedDimensions,
+  computeTargetBitrateBudget,
+  estimateNonVideoOverhead,
+  formatFileSize,
+  getEffectiveRateControlMode,
+  getVideoPasses,
   isSdrToHdrActive,
 } from '../src/utils/encoderMath.ts';
 import { generateSdrToHdrCubeLut } from '../src/utils/sdrToHdr.ts';
@@ -22,6 +27,7 @@ import type {
   LogEntry,
   LogLevel,
   MediaProbeInfo,
+  OversizedAction,
   PostQueueAction,
   QueueJob,
   TritiumTemplate,
@@ -165,6 +171,7 @@ interface PersistedSession {
   updatedAt: string;
   preventSleep: boolean;
   postQueueAction: PostQueueAction;
+  oversizedAction?: OversizedAction;
   queue: QueueJob[];
 }
 
@@ -447,6 +454,7 @@ export class EncoderEngine {
   public isPaused = false;
   public preventSleep = true;
   public postQueueAction: PostQueueAction = 'none';
+  public oversizedAction: OversizedAction = 'warn';
 
   private activeChildren = new Set<ChildProcess>();
   private activeJobId: string | null = null;
@@ -478,6 +486,7 @@ export class EncoderEngine {
         updatedAt: new Date().toISOString(),
         preventSleep: this.preventSleep,
         postQueueAction: this.postQueueAction,
+        oversizedAction: this.oversizedAction,
         queue: this.queue,
       };
       writeJsonAtomic(SESSION_FILE, payload);
@@ -497,9 +506,17 @@ export class EncoderEngine {
       if (
         parsed.postQueueAction === 'none' ||
         parsed.postQueueAction === 'sleep' ||
+        parsed.postQueueAction === 'hibernate' ||
         parsed.postQueueAction === 'shutdown'
       ) {
         this.postQueueAction = parsed.postQueueAction;
+      }
+      if (
+        parsed.oversizedAction === 'warn' ||
+        parsed.oversizedAction === 'pause' ||
+        parsed.oversizedAction === 'pause_hibernate'
+      ) {
+        this.oversizedAction = parsed.oversizedAction;
       }
 
       let recoveredCount = 0;
@@ -1198,13 +1215,19 @@ export class EncoderEngine {
     const audioCodecText = firstAudio
       ? `${firstAudio.codec === 'libopus' ? 'Opus' : firstAudio.codec === 'libmp3lame' ? 'MP3' : firstAudio.codec === 'pcm_s16le' ? 'WAV' : firstAudio.codec.toUpperCase()}${firstAudio.codec === 'copy' || firstAudio.codec === 'flac' || firstAudio.codec === 'pcm_s16le' ? '' : ` ${firstAudio.bitrateKbps}k`}`
       : 'Audio';
+    const isTargetSize = !isAudioOnly && getEffectiveRateControlMode(config) === 'target_size';
+    const targetBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
+    const passTag = isTargetSize && getVideoPasses(config) === 2 ? ' 2-Pass' : '';
+    const vbrTag = targetBudget ? `${targetBudget.videoBitrateKbps}k${passTag}` : `VBR${passTag}`;
     const codecSummary = isAudioOnly
       ? `Audio Only (${audioCodecText})`
       : config.video.codec === 'svt_av1_tritium'
         ? config.video.segmentation?.enabled
-          ? `SVT-AV1-Tritium (P${config.video.tritium.preset} CRF ${config.video.tritium.crf} · ${config.video.segmentation.workers}w)`
-          : `SVT-AV1-Tritium (P${config.video.tritium.preset} CRF ${config.video.tritium.crf})`
-        : config.video.codec;
+          ? `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? vbrTag : `CRF ${config.video.tritium.crf}`} · ${config.video.segmentation.workers}w)`
+          : `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? vbrTag : `CRF ${config.video.tritium.crf}`})`
+        : isTargetSize
+          ? `${config.video.codec} (${vbrTag})`
+          : config.video.codec;
     const job: QueueJob = {
       id: `job_${crypto.randomBytes(4).toString('hex')}`,
       enabled: true,
@@ -1219,6 +1242,7 @@ export class EncoderEngine {
       speed: '0.0x',
       eta: '--:--',
       currentStage: 'Queued',
+      targetSizeBytes: targetBudget?.targetBytes,
     };
     this.queue.push(job);
     this.saveSessionToDisk(true);
@@ -1294,6 +1318,12 @@ export class EncoderEngine {
       job.eta = '--:--';
       job.chunksDone = undefined;
       job.chunksTotal = undefined;
+      job.estimatedSizeBytes = undefined;
+      job.currentEncodedBytes = undefined;
+      job.avgBitrateKbps = undefined;
+      job.oversizedState = undefined;
+      job.oversizedReason = undefined;
+      job.oversizedActionTriggered = undefined;
       job.currentStage = 'Queued';
       job.overallStage = undefined;
       this.appendLog('info', 'Queue', `Re-queued "${job.inputName}".`);
@@ -1349,17 +1379,28 @@ export class EncoderEngine {
     this.saveSessionToDisk(true);
   }
 
+  public setOversizedAction(action: OversizedAction): void {
+    this.oversizedAction = action;
+    this.saveSessionToDisk(true);
+    this.broadcastQueue();
+  }
+
   public executePowerAction(action: PostQueueAction): void {
     if (action === 'none') return;
-    this.appendLog('warn', 'Power', `Executing post-queue power action: ${action}`);
+    this.appendLog('warn', 'Power', `Executing power action: ${action}`);
     if (IS_WIN) {
       if (action === 'shutdown') {
-        spawn('shutdown', ['/s', '/t', '0'], { shell: false, windowsHide: true });
+        const proc = spawn('shutdown', ['/s', '/t', '0'], { shell: false, windowsHide: true });
+        proc.on('error', () => {});
+      } else if (action === 'hibernate') {
+        const proc = spawn('shutdown', ['/h'], { shell: false, windowsHide: true });
+        proc.on('error', () => {});
       } else if (action === 'sleep') {
-        spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], {
+        const proc = spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], {
           shell: false,
           windowsHide: true,
         });
+        proc.on('error', () => {});
       }
     } else if (process.platform === 'darwin') {
       if (action === 'shutdown') {
@@ -1369,7 +1410,7 @@ export class EncoderEngine {
           { shell: false }
         );
         proc.on('error', () => {});
-      } else if (action === 'sleep') {
+      } else if (action === 'sleep' || action === 'hibernate') {
         const proc = spawn('pmset', ['sleepnow'], { shell: false });
         proc.on('error', () => {});
       }
@@ -1377,6 +1418,23 @@ export class EncoderEngine {
       if (action === 'shutdown') {
         const proc = spawn('systemctl', ['poweroff'], { shell: false });
         proc.on('error', () => {});
+      } else if (action === 'hibernate') {
+        const proc = spawn('systemctl', ['hibernate'], { shell: false });
+        proc.on('error', () => {
+          const fallback = spawn('systemctl', ['suspend'], { shell: false });
+          fallback.on('error', () => {});
+        });
+        proc.on('close', (code) => {
+          if (code && code !== 0) {
+            this.appendLog(
+              'warn',
+              'Power',
+              `systemctl hibernate exited (${code}) — falling back to systemctl suspend.`
+            );
+            const fallback = spawn('systemctl', ['suspend'], { shell: false });
+            fallback.on('error', () => {});
+          }
+        });
       } else if (action === 'sleep') {
         const proc = spawn('systemctl', ['suspend'], { shell: false });
         proc.on('error', () => {});
@@ -1525,7 +1583,7 @@ while ($true) { Start-Sleep -Seconds 30 }
     await Promise.all(children.map((c) => killProcessTree(c)));
   }
 
-  public async pauseQueue(): Promise<void> {
+  public async pauseQueue(customStage?: string): Promise<void> {
     this.isRunning = false;
     this.isPaused = true;
     const active = this.queue.find((j) => j.id === this.activeJobId);
@@ -1535,9 +1593,10 @@ while ($true) { Start-Sleep -Seconds 30 }
       active.speed = '0.0x';
       active.eta = '--:--';
       active.currentStage =
-        active.chunksTotal && active.chunksDone !== undefined
+        customStage ||
+        (active.chunksTotal && active.chunksDone !== undefined
           ? `Paused (${active.chunksDone}/${active.chunksTotal} segments saved)`
-          : 'Paused (Resume ready)';
+          : 'Paused (Resume ready)');
     }
     await this.killAllActiveChildren();
     if (active) {
@@ -1547,10 +1606,121 @@ while ($true) { Start-Sleep -Seconds 30 }
     this.appendLog(
       'warn',
       'Queue',
-      'Encoding paused. All worker process trees terminated cleanly; completed segments preserved for Resume.'
+      customStage
+        ? `${customStage} — worker processes stopped cleanly; checkpoints preserved for Resume.`
+        : 'Encoding paused. All worker process trees terminated cleanly; completed segments preserved for Resume.'
     );
     this.saveSessionToDisk(true);
     this.broadcastQueue();
+  }
+
+  public async pauseAndHibernate(reason?: string): Promise<void> {
+    await this.pauseQueue(reason || 'Paused — Hibernating PC');
+    this.appendLog(
+      'warn',
+      'Power',
+      'Queue safely paused with checkpoints saved. Starting 60s Hibernate countdown...'
+    );
+    this.broadcast('power_countdown', { action: 'hibernate', seconds: 60 });
+  }
+
+  private updateJobSizeEstimate(
+    job: QueueJob,
+    encodedBytes: number,
+    encodedDurationSec: number,
+    totalDurationSec: number,
+    nonVideo: { audioBytes: number; subtitleBytes: number; overheadRatio: number },
+    options?: { completedChunks?: number; includeNonVideoInBytes?: boolean }
+  ): void {
+    if (encodedBytes <= 0 || encodedDurationSec <= 0.5 || totalDurationSec <= 0) return;
+
+    const progressFrac = Math.min(1, encodedDurationSec / totalDurationSec);
+    let projectedTotalBytes: number;
+    let avgVideoBitrateKbps: number;
+
+    if (options?.includeNonVideoInBytes) {
+      projectedTotalBytes = Math.round((encodedBytes / encodedDurationSec) * totalDurationSec);
+      const nonVideoSoFar = (nonVideo.audioBytes + nonVideo.subtitleBytes) * progressFrac;
+      const videoBytesSoFar = Math.max(0, encodedBytes - nonVideoSoFar);
+      avgVideoBitrateKbps = Math.max(
+        0,
+        Math.round((videoBytesSoFar * 8) / (encodedDurationSec * 1000))
+      );
+    } else {
+      avgVideoBitrateKbps = Math.round((encodedBytes * 8) / (encodedDurationSec * 1000));
+      const projectedVideoBytes = (encodedBytes / encodedDurationSec) * totalDurationSec;
+      projectedTotalBytes = Math.round(
+        (projectedVideoBytes + nonVideo.audioBytes + nonVideo.subtitleBytes) *
+          (1 + nonVideo.overheadRatio)
+      );
+    }
+
+    job.currentEncodedBytes = encodedBytes;
+    job.avgBitrateKbps = avgVideoBitrateKbps;
+
+    const hasEarlySample = encodedDurationSec >= 3 || (options?.completedChunks ?? 0) >= 1;
+    if (hasEarlySample) {
+      job.estimatedSizeBytes = projectedTotalBytes;
+    }
+
+    const stabilized =
+      progressFrac >= 0.05 || encodedDurationSec >= 30 || (options?.completedChunks ?? 0) >= 2;
+    if (!stabilized) return;
+
+    const isTargetSizeMode =
+      getEffectiveRateControlMode(job.config) === 'target_size' &&
+      typeof job.targetSizeBytes === 'number' &&
+      job.targetSizeBytes > 0;
+    const referenceBytes = isTargetSizeMode
+      ? job.targetSizeBytes!
+      : job.config.probe?.fileSizeBytes ?? 0;
+
+    if (referenceBytes <= 0) {
+      job.oversizedState = 'normal';
+      job.oversizedReason = undefined;
+      return;
+    }
+
+    const ratio = projectedTotalBytes / referenceBytes;
+    const pctDisplay = Math.round(ratio * 100);
+    const warnThreshold = isTargetSizeMode ? 1.05 : 0.9;
+    const overThreshold = isTargetSizeMode ? 1.1 : 1.0;
+
+    let nextState: 'normal' | 'warning' | 'oversized' = 'normal';
+    let nextReason: string | undefined;
+
+    if (ratio > overThreshold) {
+      nextState = 'oversized';
+      nextReason = isTargetSizeMode
+        ? `Est. ${formatFileSize(projectedTotalBytes)} exceeds target ${formatFileSize(referenceBytes)} (${pctDisplay}%)`
+        : `Est. ${formatFileSize(projectedTotalBytes)} exceeds source ${formatFileSize(referenceBytes)} (${pctDisplay}%)`;
+    } else if (ratio >= warnThreshold) {
+      nextState = 'warning';
+      nextReason = isTargetSizeMode
+        ? `Est. ${formatFileSize(projectedTotalBytes)} is ${pctDisplay}% of target ${formatFileSize(referenceBytes)}`
+        : `Est. ${formatFileSize(projectedTotalBytes)} is ${pctDisplay}% of source ${formatFileSize(referenceBytes)}`;
+    }
+
+    job.oversizedState = nextState;
+    job.oversizedReason = nextReason;
+
+    if (nextState === 'oversized' && !job.oversizedActionTriggered && job.status === 'running') {
+      if (this.oversizedAction === 'pause') {
+        job.oversizedActionTriggered = true;
+        this.appendLog('warn', 'Size Guard', `Auto-pausing "${job.inputName}": ${nextReason}`);
+        void this.pauseQueue(`Paused (Oversized · Est. ${formatFileSize(projectedTotalBytes)})`);
+      } else if (this.oversizedAction === 'pause_hibernate') {
+        job.oversizedActionTriggered = true;
+        this.appendLog(
+          'warn',
+          'Size Guard',
+          `Auto-pausing & hibernating "${job.inputName}": ${nextReason}`
+        );
+        void this.pauseAndHibernate(
+          `Paused (Oversized · Est. ${formatFileSize(projectedTotalBytes)}) — Hibernating`
+        );
+      }
+    }
   }
 
   public async stopQueue(): Promise<void> {
@@ -2087,12 +2257,17 @@ while ($true) { Start-Sleep -Seconds 30 }
     svtArgs: string[],
     totalFrames: number,
     sourceFps: number,
-    progressRange: [number, number] = [0, 95]
+    progressRange: [number, number] = [0, 95],
+    options?: {
+      stagePrefix?: string;
+      onFrameProgress?: (encodedFrames: number) => void;
+    }
   ): Promise<void> {
     const [minPct, maxPct] = progressRange;
-    job.overallStage = 'SVT-AV1-Tritium';
-    job.currentStage = 'Encoding video (SVT-AV1-Tritium)...';
-    job.activeTasks = [{ id: 'tritium', kind: 'video', label: 'SVT-AV1-Tritium', progress: 0 }];
+    const stagePrefix = options?.stagePrefix || 'SVT-AV1-Tritium';
+    job.overallStage = stagePrefix;
+    job.currentStage = `Encoding video (${stagePrefix})...`;
+    job.activeTasks = [{ id: 'tritium', kind: 'video', label: stagePrefix, progress: 0 }];
     this.broadcastQueue();
     this.appendLog(
       'cmd',
@@ -2200,16 +2375,16 @@ while ($true) { Start-Sleep -Seconds 30 }
             const remSec = Math.max(0, Math.round((totalFrames - encodedFrames) / curFps));
             job.eta = formatEta(remSec);
           }
-          job.overallStage = 'SVT-AV1-Tritium';
+          job.overallStage = stagePrefix;
           job.currentStage =
             totalFrames > 0
-              ? `SVT-AV1-Tritium · ${encodedFrames.toLocaleString('en-US')} / ${totalFrames.toLocaleString('en-US')} f`
-              : `SVT-AV1-Tritium · ${encodedFrames.toLocaleString('en-US')} f`;
+              ? `${stagePrefix} · ${encodedFrames.toLocaleString('en-US')} / ${totalFrames.toLocaleString('en-US')} f`
+              : `${stagePrefix} · ${encodedFrames.toLocaleString('en-US')} f`;
           job.activeTasks = [
             {
               id: 'tritium',
               kind: 'video',
-              label: 'SVT-AV1-Tritium',
+              label: stagePrefix,
               progress: taskPct,
               detail: `${curFps.toFixed(1)} fps`,
             },
@@ -2221,6 +2396,9 @@ while ($true) { Start-Sleep -Seconds 30 }
             lastFrames = encodedFrames;
             lastBroadcastMs = now;
             job.progress = pct;
+            if (options?.onFrameProgress) {
+              options.onFrameProgress(encodedFrames);
+            }
             this.broadcastQueue();
           }
         }
@@ -2617,6 +2795,12 @@ while ($true) { Start-Sleep -Seconds 30 }
     job.errorMessage = undefined;
     if (!isResuming) {
       job.progress = 0;
+      job.estimatedSizeBytes = undefined;
+      job.currentEncodedBytes = undefined;
+      job.avgBitrateKbps = undefined;
+      job.oversizedState = undefined;
+      job.oversizedReason = undefined;
+      job.oversizedActionTriggered = undefined;
     }
     job.currentStage = isResuming
       ? 'Resuming from checkpoint...'
@@ -2716,6 +2900,30 @@ while ($true) { Start-Sleep -Seconds 30 }
 
     const hasTranscodedAudio = cfg.audioTracks.some((a) => a.enabled && a.codec !== 'copy');
     const videoProgressStart = hasTranscodedAudio ? 15 : 5;
+    const rateControlMode = getEffectiveRateControlMode(cfg);
+    const targetBudget =
+      rateControlMode === 'target_size' ? computeTargetBitrateBudget(cfg) : null;
+    const isTwoPassVbr = rateControlMode === 'target_size' && getVideoPasses(cfg) === 2;
+    const targetVideoKbps = targetBudget?.videoBitrateKbps ?? null;
+    if (targetBudget) {
+      job.targetSizeBytes = targetBudget.targetBytes;
+    }
+    const nullSink = IS_WIN ? 'NUL' : '/dev/null';
+
+    const getNonVideoOverhead = () => {
+      const actualAudioBytes = new Map<number, number>();
+      for (const [outIdx, filePath] of preEncodedAudioFiles.entries()) {
+        try {
+          if (fs.existsSync(filePath)) {
+            actualAudioBytes.set(outIdx, fs.statSync(filePath).size);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return estimateNonVideoOverhead(cfg, actualAudioBytes);
+    };
+
     const sdrToHdrActive = isSdrToHdrActive(cfg);
     const hdrContainerArgs: string[] = sdrToHdrActive
       ? [
@@ -3233,6 +3441,7 @@ while ($true) { Start-Sleep -Seconds 30 }
               // Scan disk to verify which chunks are already safely completed
               const completedSet = new Set<number>();
               let completedFrames = 0;
+              let completedChunkBytes = 0;
               for (const seg of segments) {
                 const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
                 const chunkTmp = path.join(
@@ -3240,13 +3449,13 @@ while ($true) { Start-Sleep -Seconds 30 }
                   `chunk_${String(seg.index).padStart(4, '0')}.tmp.ivf`
                 );
                 await safeRemovePath(chunkTmp, 2);
-                if (
-                  segCfg.autoResume &&
-                  fs.existsSync(chunkPath) &&
-                  fs.statSync(chunkPath).size > 512
-                ) {
-                  completedSet.add(seg.index);
-                  completedFrames += seg.frameCount * fpsMultiplier;
+                if (segCfg.autoResume && fs.existsSync(chunkPath)) {
+                  const chunkSize = fs.statSync(chunkPath).size;
+                  if (chunkSize > 512) {
+                    completedSet.add(seg.index);
+                    completedFrames += seg.frameCount * fpsMultiplier;
+                    completedChunkBytes += chunkSize;
+                  }
                 }
               }
 
@@ -3325,7 +3534,14 @@ while ($true) { Start-Sleep -Seconds 30 }
               // Stage 2: Bounded parallel worker pool with automatic OOM recovery retry
               const activeProgress = new Map<
                 number,
-                { framesDone: number; expectedFrames: number; fps: number }
+                {
+                  framesDone: number;
+                  expectedFrames: number;
+                  fps: number;
+                  tmpPath: string;
+                  pass: 1 | 2;
+                  totalPasses: 1 | 2;
+                }
               >();
               const pendingQueue: SegmentPlanItem[] = [...pendingSegments];
               const oomRetryCount = new Map<number, number>();
@@ -3335,33 +3551,66 @@ while ($true) { Start-Sleep -Seconds 30 }
               let lastBroadcastMs = 0;
               let poolError: Error | null = null;
               let activeWorkersRunning = 0;
+              const nonVideoOverhead = getNonVideoOverhead();
+              const effectiveFps = Math.max(1, fps * fpsMultiplier);
+              const totalVideoDurationSec =
+                cfg.probe?.durationSec && cfg.probe.durationSec > 0
+                  ? cfg.probe.durationSec
+                  : totalOutputFrames / effectiveFps;
 
               const updateAggregateProgress = (force = false) => {
                 const now = Date.now();
                 if (!force && now - lastBroadcastMs < 600) return;
                 lastBroadcastMs = now;
 
-                let inFlightFrames = 0;
+                let inFlightWeightedFrames = 0;
+                let inFlightOutputFrames = 0;
+                let inFlightBytes = 0;
                 let combinedFps = 0;
                 const activeTasksList: ActiveTaskProgress[] = [];
                 const sortedActive = Array.from(activeProgress.entries()).sort((a, b) => a[0] - b[0]);
                 for (const [segIdx, st] of sortedActive) {
-                  inFlightFrames += st.framesDone;
+                  const passWeight =
+                    st.totalPasses === 2
+                      ? st.pass === 1
+                        ? st.framesDone * 0.45
+                        : st.expectedFrames * 0.45 + st.framesDone * 0.55
+                      : st.framesDone;
+                  inFlightWeightedFrames += passWeight;
                   combinedFps += st.fps;
+
+                  if (st.totalPasses === 1 || st.pass === 2) {
+                    try {
+                      if (fs.existsSync(st.tmpPath)) {
+                        const tmpBytes = fs.statSync(st.tmpPath).size;
+                        if (tmpBytes > 512 && st.framesDone > 0) {
+                          inFlightBytes += tmpBytes;
+                          inFlightOutputFrames += st.framesDone;
+                        }
+                      }
+                    } catch {
+                      // ignore stat races while SvtAv1EncApp writes
+                    }
+                  }
+
                   const segPct =
                     st.expectedFrames > 0
-                      ? Math.min(99.9, Math.round((st.framesDone / st.expectedFrames) * 1000) / 10)
+                      ? Math.min(99.9, Math.round((passWeight / st.expectedFrames) * 1000) / 10)
                       : 0;
+                  const passLabel = st.totalPasses === 2 ? ` P${st.pass}` : '';
                   activeTasksList.push({
                     id: `seg-${segIdx}`,
                     kind: 'video',
-                    label: `Seg #${segIdx + 1}/${segments.length}`,
+                    label: `Seg #${segIdx + 1}/${segments.length}${passLabel}`,
                     progress: segPct,
                     detail: st.fps > 0 ? `${st.fps.toFixed(1)} fps` : '...',
                   });
                 }
 
-                const encodedTotal = Math.min(totalOutputFrames, completedFrames + inFlightFrames);
+                const encodedTotal = Math.min(
+                  totalOutputFrames,
+                  completedFrames + inFlightWeightedFrames
+                );
                 const videoFrac = totalOutputFrames > 0 ? encodedTotal / totalOutputFrames : 0;
                 const pct =
                   totalOutputFrames > 0
@@ -3377,11 +3626,26 @@ while ($true) { Start-Sleep -Seconds 30 }
                 job.chunksTotal = segments.length;
                 job.fps = Math.round(combinedFps * 100) / 100;
                 if (fps > 0 && combinedFps > 0) {
-                  job.speed = `${(combinedFps / (fps * fpsMultiplier)).toFixed(2)}x`;
+                  job.speed = `${(combinedFps / effectiveFps).toFixed(2)}x`;
                 }
                 if (combinedFps > 0 && totalOutputFrames > encodedTotal) {
                   job.eta = formatEta((totalOutputFrames - encodedTotal) / combinedFps);
                 }
+
+                const sizeSampleBytes = completedChunkBytes + inFlightBytes;
+                const sizeSampleDurationSec =
+                  (completedFrames + inFlightOutputFrames) / effectiveFps;
+                if (sizeSampleBytes > 0 && sizeSampleDurationSec > 0) {
+                  this.updateJobSizeEstimate(
+                    job,
+                    sizeSampleBytes,
+                    sizeSampleDurationSec,
+                    totalVideoDurationSec,
+                    nonVideoOverhead,
+                    { completedChunks: completedSet.size }
+                  );
+                }
+
                 job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
                 job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || activeWorkersCap}w`;
                 job.activeTasks = activeTasksList;
@@ -3423,15 +3687,21 @@ while ($true) { Start-Sleep -Seconds 30 }
                     const padIdx = String(seg.index).padStart(4, '0');
                     const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
                     const chunkTmp = path.join(chunksDir, `chunk_${padIdx}.tmp.ivf`);
+                    const chunkStat = path.join(chunksDir, `chunk_${padIdx}.stat`);
                     const chunkRpuOut = path.join(chunksDir, `chunk_${padIdx}_rpu.bin`);
                     const chunkHdr10pOut = path.join(chunksDir, `chunk_${padIdx}_hdr10p.json`);
                     const expectedChunkFrames = seg.frameCount * fpsMultiplier;
+                    const chunkPasses: 1 | 2 = isTwoPassVbr && targetVideoKbps ? 2 : 1;
 
                     await safeRemovePath(chunkTmp, 2);
+                    await safeRemovePath(chunkStat, 2);
                     activeProgress.set(seg.index, {
                       framesDone: 0,
                       expectedFrames: expectedChunkFrames,
                       fps: 0,
+                      tmpPath: chunkTmp,
+                      pass: 1,
+                      totalPasses: chunkPasses,
                     });
                     updateAggregateProgress(true);
 
@@ -3503,84 +3773,207 @@ while ($true) { Start-Sleep -Seconds 30 }
                         '-'
                       );
 
-                      let svtParams = buildTritiumParamsArgs(cfg, {
-                        rpuPath: chunkRpuPath,
-                        hdr10pPath: chunkHdr10pPath,
-                        includePlaceholderPaths: false,
-                      });
-                      if (oomSafeMode) {
-                        const retryNum = oomRetryCount.get(seg.index) ?? 1;
-                        svtParams = setOrReplaceCliFlag(svtParams, '--lp', retryNum >= 2 ? '2' : '3');
-                        svtParams = setOrReplaceCliFlag(
-                          svtParams,
-                          '--lookahead',
-                          retryNum >= 2 ? '24' : '33'
-                        );
-                      } else {
-                        if (memBudget.svtLp !== null) {
-                          svtParams = setOrReplaceCliFlag(svtParams, '--lp', String(memBudget.svtLp));
-                        }
-                        if (memBudget.svtLookaheadCap !== null) {
-                          svtParams = setOrReplaceCliFlag(
-                            svtParams,
+                      const applyMemFlags = (params: string[]): string[] => {
+                        let next = params;
+                        if (oomSafeMode) {
+                          const retryNum = oomRetryCount.get(seg.index) ?? 1;
+                          next = setOrReplaceCliFlag(next, '--lp', retryNum >= 2 ? '2' : '3');
+                          next = setOrReplaceCliFlag(
+                            next,
                             '--lookahead',
-                            String(memBudget.svtLookaheadCap)
+                            retryNum >= 2 ? '24' : '33'
+                          );
+                        } else {
+                          if (memBudget.svtLp !== null) {
+                            next = setOrReplaceCliFlag(next, '--lp', String(memBudget.svtLp));
+                          }
+                          if (memBudget.svtLookaheadCap !== null) {
+                            next = setOrReplaceCliFlag(
+                              next,
+                              '--lookahead',
+                              String(memBudget.svtLookaheadCap)
+                            );
+                          }
+                        }
+                        return next;
+                      };
+
+                      if (chunkPasses === 2 && targetVideoKbps) {
+                        const svtPass1Params = applyMemFlags(
+                          buildTritiumParamsArgs(cfg, {
+                            rpuPath: chunkRpuPath,
+                            hdr10pPath: chunkHdr10pPath,
+                            includePlaceholderPaths: false,
+                            targetBitrateKbps: targetVideoKbps,
+                            pass: 1,
+                            statsPath: chunkStat,
+                          })
+                        );
+                        const svtPass1Args = [
+                          '-i',
+                          'stdin',
+                          ...svtPass1Params,
+                          '--progress',
+                          '2',
+                          '-b',
+                          nullSink,
+                        ];
+                        if (
+                          seg.index === 0 ||
+                          seg.index === pendingSegments[0]?.index ||
+                          oomRetryCount.has(seg.index)
+                        ) {
+                          this.appendLog(
+                            'cmd',
+                            `Tritium #${seg.index + 1} P1`,
+                            `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtPass1Args.join(' ')}`
                           );
                         }
-                      }
 
-                      const svtArgs = [
-                        '-i',
-                        'stdin',
-                        ...svtParams,
-                        '--progress',
-                        '2',
-                        '-b',
-                        chunkTmp,
-                      ];
+                        await this.runTritiumChunkPipe(
+                          job,
+                          ffmpegBin,
+                          ffArgs,
+                          svtBin,
+                          svtPass1Args,
+                          seg.index,
+                          expectedChunkFrames,
+                          (cIdx, fDone, cFps) => {
+                            activeProgress.set(cIdx, {
+                              framesDone: fDone,
+                              expectedFrames: expectedChunkFrames,
+                              fps: cFps,
+                              tmpPath: chunkTmp,
+                              pass: 1,
+                              totalPasses: 2,
+                            });
+                            updateAggregateProgress(false);
+                          }
+                        );
+                        if (job.status !== 'running') {
+                          await safeRemovePath(chunkTmp, 2);
+                          break;
+                        }
 
-                      if (
-                        seg.index === 0 ||
-                        seg.index === pendingSegments[0]?.index ||
-                        oomRetryCount.has(seg.index)
-                      ) {
-                        this.appendLog(
-                          'cmd',
-                          `Tritium #${seg.index + 1}`,
-                          `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
+                        const svtPass2Params = applyMemFlags(
+                          buildTritiumParamsArgs(cfg, {
+                            rpuPath: chunkRpuPath,
+                            hdr10pPath: chunkHdr10pPath,
+                            includePlaceholderPaths: false,
+                            targetBitrateKbps: targetVideoKbps,
+                            pass: 2,
+                            statsPath: chunkStat,
+                          })
+                        );
+                        const svtPass2Args = [
+                          '-i',
+                          'stdin',
+                          ...svtPass2Params,
+                          '--progress',
+                          '2',
+                          '-b',
+                          chunkTmp,
+                        ];
+                        if (
+                          seg.index === 0 ||
+                          seg.index === pendingSegments[0]?.index ||
+                          oomRetryCount.has(seg.index)
+                        ) {
+                          this.appendLog(
+                            'cmd',
+                            `Tritium #${seg.index + 1} P2`,
+                            `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtPass2Args.join(' ')}`
+                          );
+                        }
+
+                        await this.runTritiumChunkPipe(
+                          job,
+                          ffmpegBin,
+                          ffArgs,
+                          svtBin,
+                          svtPass2Args,
+                          seg.index,
+                          expectedChunkFrames,
+                          (cIdx, fDone, cFps) => {
+                            activeProgress.set(cIdx, {
+                              framesDone: fDone,
+                              expectedFrames: expectedChunkFrames,
+                              fps: cFps,
+                              tmpPath: chunkTmp,
+                              pass: 2,
+                              totalPasses: 2,
+                            });
+                            updateAggregateProgress(false);
+                          }
+                        );
+                      } else {
+                        const svtParams = applyMemFlags(
+                          buildTritiumParamsArgs(cfg, {
+                            rpuPath: chunkRpuPath,
+                            hdr10pPath: chunkHdr10pPath,
+                            includePlaceholderPaths: false,
+                            targetBitrateKbps: targetVideoKbps,
+                          })
+                        );
+
+                        const svtArgs = [
+                          '-i',
+                          'stdin',
+                          ...svtParams,
+                          '--progress',
+                          '2',
+                          '-b',
+                          chunkTmp,
+                        ];
+
+                        if (
+                          seg.index === 0 ||
+                          seg.index === pendingSegments[0]?.index ||
+                          oomRetryCount.has(seg.index)
+                        ) {
+                          this.appendLog(
+                            'cmd',
+                            `Tritium #${seg.index + 1}`,
+                            `${path.basename(ffmpegBin)} ${ffArgs.join(' ')} | ${path.basename(svtBin)} ${svtArgs.join(' ')}`
+                          );
+                        }
+
+                        await this.runTritiumChunkPipe(
+                          job,
+                          ffmpegBin,
+                          ffArgs,
+                          svtBin,
+                          svtArgs,
+                          seg.index,
+                          expectedChunkFrames,
+                          (cIdx, fDone, cFps) => {
+                            activeProgress.set(cIdx, {
+                              framesDone: fDone,
+                              expectedFrames: expectedChunkFrames,
+                              fps: cFps,
+                              tmpPath: chunkTmp,
+                              pass: 1,
+                              totalPasses: 1,
+                            });
+                            updateAggregateProgress(false);
+                          }
                         );
                       }
-
-                      await this.runTritiumChunkPipe(
-                        job,
-                        ffmpegBin,
-                        ffArgs,
-                        svtBin,
-                        svtArgs,
-                        seg.index,
-                        expectedChunkFrames,
-                        (cIdx, fDone, cFps) => {
-                          activeProgress.set(cIdx, {
-                            framesDone: fDone,
-                            expectedFrames: expectedChunkFrames,
-                            fps: cFps,
-                          });
-                          updateAggregateProgress(false);
-                        }
-                      );
 
                       if (job.status !== 'running') {
                         await safeRemovePath(chunkTmp, 2);
                         break;
                       }
 
-                      if (!fs.existsSync(chunkTmp) || fs.statSync(chunkTmp).size <= 512) {
+                      const finalChunkSize = fs.existsSync(chunkTmp) ? fs.statSync(chunkTmp).size : 0;
+                      if (finalChunkSize <= 512) {
                         throw new Error(`Segment #${seg.index + 1} produced empty or corrupt IVF output.`);
                       }
                       fs.renameSync(chunkTmp, chunkPath);
 
                       completedSet.add(seg.index);
                       completedFrames += expectedChunkFrames;
+                      completedChunkBytes += finalChunkSize;
                       checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
                       writeCheckpoint();
                       this.saveSessionToDisk(false);
@@ -3623,6 +4016,7 @@ while ($true) { Start-Sleep -Seconds 30 }
                       activeProgress.delete(seg.index);
                       await safeRemovePath(chunkRpuOut, 2);
                       await safeRemovePath(chunkHdr10pOut, 2);
+                      await safeRemovePath(chunkStat, 2);
                       if (job.status === 'running') {
                         updateAggregateProgress(true);
                       }
@@ -3693,7 +4087,9 @@ while ($true) { Start-Sleep -Seconds 30 }
             // Single continuous SVT-AV1-Tritium stream (when segmentation is OFF or packet indexing unavailable)
             const videoIvfPath = path.join(asciiTempDir, 'video.ivf');
             const videoIvfTmp = path.join(asciiTempDir, 'video.tmp.ivf');
+            const svtStatPath = path.join(asciiTempDir, 'tritium_2pass.stat');
             await safeRemovePath(videoIvfTmp, 2);
+            await safeRemovePath(svtStatPath, 2);
 
             const ffPipeArgs: string[] = [
               '-hide_banner',
@@ -3718,47 +4114,100 @@ while ($true) { Start-Sleep -Seconds 30 }
             const singlePixels = singlePlannedDims
               ? singlePlannedDims.outputWidth * singlePlannedDims.outputHeight
               : (cfg.probe?.width || 1920) * (cfg.probe?.height || 1080);
-            let singleSvtParams = buildTritiumParamsArgs(cfg, {
-              rpuPath: extractedRpuPath,
-              hdr10pPath: extractedHdr10pPath,
-              includePlaceholderPaths: false,
-            });
-            const singleBudget = computeTritiumMemoryBudget(1, singlePixels, singleSvtParams);
-            if (singleBudget.svtLp !== null) {
-              singleSvtParams = setOrReplaceCliFlag(
-                singleSvtParams,
-                '--lp',
-                String(singleBudget.svtLp)
-              );
-            }
-            if (singleBudget.svtLookaheadCap !== null) {
-              singleSvtParams = setOrReplaceCliFlag(
-                singleSvtParams,
-                '--lookahead',
-                String(singleBudget.svtLookaheadCap)
-              );
-            }
-            const svtArgs = [
-              '-i',
-              'stdin',
-              ...singleSvtParams,
-              '--progress',
-              '2',
-              '-b',
-              videoIvfTmp,
-            ];
 
-            const totalFrames = Math.round((cfg.probe?.durationSec ?? 0) * fps * fpsMultiplier);
-            await this.runTritiumPipedEncode(
-              job,
-              ffmpegBin,
-              ffPipeArgs,
-              svtBin,
-              svtArgs,
-              totalFrames,
-              fps * fpsMultiplier,
-              [videoProgressStart, 95]
-            );
+            const buildSingleSvtArgs = (pass: 1 | 2 | null, outTarget: string): string[] => {
+              let params = buildTritiumParamsArgs(cfg, {
+                rpuPath: extractedRpuPath,
+                hdr10pPath: extractedHdr10pPath,
+                includePlaceholderPaths: false,
+                targetBitrateKbps: targetVideoKbps,
+                pass,
+                statsPath: pass ? svtStatPath : null,
+              });
+              const budget = computeTritiumMemoryBudget(1, singlePixels, params);
+              if (budget.svtLp !== null) {
+                params = setOrReplaceCliFlag(params, '--lp', String(budget.svtLp));
+              }
+              if (budget.svtLookaheadCap !== null) {
+                params = setOrReplaceCliFlag(
+                  params,
+                  '--lookahead',
+                  String(budget.svtLookaheadCap)
+                );
+              }
+              return ['-i', 'stdin', ...params, '--progress', '2', '-b', outTarget];
+            };
+
+            const effectiveSingleFps = Math.max(1, fps * fpsMultiplier);
+            const totalDurationSec = cfg.probe?.durationSec ?? 0;
+            const totalFrames = Math.round(totalDurationSec * effectiveSingleFps);
+            const nonVideoOverhead = getNonVideoOverhead();
+
+            const handleSingleSizePoll = (encodedFrames: number) => {
+              try {
+                if (encodedFrames <= 0 || !fs.existsSync(videoIvfTmp)) return;
+                const bytes = fs.statSync(videoIvfTmp).size;
+                this.updateJobSizeEstimate(
+                  job,
+                  bytes,
+                  encodedFrames / effectiveSingleFps,
+                  totalDurationSec,
+                  nonVideoOverhead
+                );
+              } catch {
+                // ignore stat errors
+              }
+            };
+
+            try {
+              if (isTwoPassVbr && targetVideoKbps) {
+                const midPct =
+                  Math.round((videoProgressStart + (95 - videoProgressStart) * 0.4) * 10) / 10;
+                await this.runTritiumPipedEncode(
+                  job,
+                  ffmpegBin,
+                  ffPipeArgs,
+                  svtBin,
+                  buildSingleSvtArgs(1, nullSink),
+                  totalFrames,
+                  effectiveSingleFps,
+                  [videoProgressStart, midPct],
+                  { stagePrefix: 'SVT-AV1-Tritium (Pass 1/2)' }
+                );
+                if (job.status !== 'running') {
+                  await safeRemovePath(videoIvfTmp, 2);
+                  return;
+                }
+                await this.runTritiumPipedEncode(
+                  job,
+                  ffmpegBin,
+                  ffPipeArgs,
+                  svtBin,
+                  buildSingleSvtArgs(2, videoIvfTmp),
+                  totalFrames,
+                  effectiveSingleFps,
+                  [midPct, 95],
+                  {
+                    stagePrefix: 'SVT-AV1-Tritium (Pass 2/2)',
+                    onFrameProgress: handleSingleSizePoll,
+                  }
+                );
+              } else {
+                await this.runTritiumPipedEncode(
+                  job,
+                  ffmpegBin,
+                  ffPipeArgs,
+                  svtBin,
+                  buildSingleSvtArgs(null, videoIvfTmp),
+                  totalFrames,
+                  effectiveSingleFps,
+                  [videoProgressStart, 95],
+                  { onFrameProgress: handleSingleSizePoll }
+                );
+              }
+            } finally {
+              await safeRemovePath(svtStatPath, 2);
+            }
 
             if (job.status !== 'running') {
               await safeRemovePath(videoIvfTmp, 2);
@@ -3782,163 +4231,347 @@ while ($true) { Start-Sleep -Seconds 30 }
           );
           await safeRemovePath(finalTmpOut, 2);
           const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(1);
-          const args: string[] = ['-y', '-i', cfg.inputPath, ...extraInputArgs, '-map', '0:v:0'];
-          if (vfChain.length > 0) {
-            args.push('-vf', vfChain.join(','));
+          const nonVideoOverhead = getNonVideoOverhead();
+          const totalDurationSec = cfg.probe?.durationSec ?? 0;
+          const passLogPrefix = path.join(asciiTempDir, 'ff_svtav1_2pass');
+
+          const buildFallbackVideoArgs = (): string[] => {
+            const vArgs: string[] = [];
+            if (vfChain.length > 0) {
+              vArgs.push('-vf', vfChain.join(','));
+            }
+            vArgs.push(
+              '-c:v',
+              'libsvtav1',
+              '-pix_fmt',
+              'yuv420p10le',
+              '-preset',
+              String(cfg.video.tritium.preset)
+            );
+            if (rateControlMode === 'target_size' && targetVideoKbps) {
+              vArgs.push('-b:v', `${targetVideoKbps}k`);
+            } else {
+              vArgs.push('-crf', String(cfg.video.tritium.crf));
+            }
+            vArgs.push(...hdrContainerArgs, '-svtav1-params', cfg.video.libsvtav1.extraParams);
+            return vArgs;
+          };
+
+          if (isTwoPassVbr && targetVideoKbps) {
+            const midPct =
+              Math.round((videoProgressStart + (99 - videoProgressStart) * 0.42) * 10) / 10;
+            const pass1Args = [
+              '-y',
+              '-i',
+              cfg.inputPath,
+              '-map',
+              '0:v:0',
+              ...buildFallbackVideoArgs(),
+              '-pass',
+              '1',
+              '-passlogfile',
+              passLogPrefix,
+              '-an',
+              '-sn',
+              '-dn',
+              '-f',
+              'null',
+              nullSink,
+            ];
+            await this.spawnTrackedProcess(job, ffmpegBin, pass1Args, totalDurationSec, {
+              stageLabel: 'Encoding video (FFmpeg libsvtav1 Pass 1/2)...',
+              progressRange: [videoProgressStart, midPct],
+              taskId: 'video-libsvtav1-p1',
+              taskKind: 'video',
+              taskLabel: 'Video · libsvtav1 (Pass 1/2)',
+            });
+            if (job.status !== 'running') return;
+
+            const pass2Args = [
+              '-y',
+              '-i',
+              cfg.inputPath,
+              ...extraInputArgs,
+              '-map',
+              '0:v:0',
+              ...buildFallbackVideoArgs(),
+              '-pass',
+              '2',
+              '-passlogfile',
+              passLogPrefix,
+              ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+              finalTmpOut,
+            ];
+            await this.spawnTrackedProcess(job, ffmpegBin, pass2Args, totalDurationSec, {
+              stageLabel: 'Encoding video (FFmpeg libsvtav1 Pass 2/2)...',
+              progressRange: [midPct, 99],
+              taskId: 'video-libsvtav1-p2',
+              taskKind: 'video',
+              taskLabel: 'Video · libsvtav1 (Pass 2/2)',
+              outputPathToStat: finalTmpOut,
+              onProgressBytes: (bytes, curSec) => {
+                this.updateJobSizeEstimate(job, bytes, curSec, totalDurationSec, nonVideoOverhead, {
+                  includeNonVideoInBytes: true,
+                });
+              },
+            });
+          } else {
+            const args: string[] = [
+              '-y',
+              '-i',
+              cfg.inputPath,
+              ...extraInputArgs,
+              '-map',
+              '0:v:0',
+              ...buildFallbackVideoArgs(),
+              ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+              finalTmpOut,
+            ];
+            await this.spawnTrackedProcess(job, ffmpegBin, args, totalDurationSec, {
+              stageLabel: 'Encoding video (FFmpeg libsvtav1)...',
+              progressRange: [videoProgressStart, 99],
+              taskId: 'video-libsvtav1',
+              taskKind: 'video',
+              taskLabel: 'Video · libsvtav1',
+              outputPathToStat: finalTmpOut,
+              onProgressBytes: (bytes, curSec) => {
+                this.updateJobSizeEstimate(job, bytes, curSec, totalDurationSec, nonVideoOverhead, {
+                  includeNonVideoInBytes: true,
+                });
+              },
+            });
           }
-          args.push(
-            '-c:v',
-            'libsvtav1',
-            '-pix_fmt',
-            'yuv420p10le',
-            '-preset',
-            String(cfg.video.tritium.preset),
-            '-crf',
-            String(cfg.video.tritium.crf),
-            ...hdrContainerArgs,
-            '-svtav1-params',
-            cfg.video.libsvtav1.extraParams,
-            ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
-            finalTmpOut
-          );
-          await this.spawnTrackedProcess(job, ffmpegBin, args, cfg.probe?.durationSec ?? 0, {
-            stageLabel: 'Encoding video (FFmpeg libsvtav1)...',
-            progressRange: [videoProgressStart, 99],
-            taskId: 'video-libsvtav1',
-            taskKind: 'video',
-            taskLabel: 'Video · libsvtav1',
-          });
           if (job.status === 'running') {
             await commitFinalOutput();
           }
         }
       } else if (job.status === 'running' && cfg.video.codec !== 'svt_av1_tritium') {
         await safeRemovePath(finalTmpOut, 2);
-        const args: string[] = ['-y', '-i', cfg.inputPath, '-map', '0:v:0'];
-        if (vfChain.length > 0 && cfg.video.codec !== 'copy') {
-          args.push('-vf', vfChain.join(','));
-        }
+        const nonVideoOverhead = getNonVideoOverhead();
+        const totalDurationSec = cfg.probe?.durationSec ?? 0;
+        const passLogPrefix = path.join(asciiTempDir, `ff_${cfg.video.codec}_2pass`);
+        const x265StatsPath = path.join(asciiTempDir, 'x265_2pass.log');
+        const escapedX265Stats = x265StatsPath.replace(/\\/g, '/').replace(/:/g, '\\:');
 
-        if (cfg.video.codec === 'copy') {
-          args.push('-c:v', 'copy');
-        } else if (cfg.video.codec === 'libx265') {
-          const c = cfg.video.x265;
-          let x265Params = c.extraParams;
-          if (sdrToHdrActive) {
-            const s2h = cfg.hdr.sdrToHdr;
-            const isHlg = s2h.transfer === 'hlg';
-            const peak = Math.max(300, Math.round(s2h.peakNits || 1000));
-            const maxFall = Math.max(100, Math.round(s2h.maxFallNits || 400));
-            const hdrExtra = isHlg
-              ? 'repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:atc-sei=18'
-              : `hdr10=1:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${peak * 10000},1):max-cll=${peak},${maxFall}`;
-            x265Params = x265Params ? `${x265Params}:${hdrExtra}` : hdrExtra;
+        const buildFfmpegCodecArgs = (pass: 1 | 2 | null): string[] => {
+          const vArgs: string[] = [];
+          if (vfChain.length > 0 && cfg.video.codec !== 'copy') {
+            vArgs.push('-vf', vfChain.join(','));
           }
-          args.push(
-            '-c:v',
-            'libx265',
-            '-pix_fmt',
-            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
-            '-preset',
-            c.preset,
-            '-crf',
-            String(c.crf),
-            ...hdrContainerArgs,
-            '-x265-params',
-            x265Params
-          );
-        } else if (cfg.video.codec === 'libx264') {
-          const c = cfg.video.x264;
-          args.push(
-            '-c:v',
-            'libx264',
-            '-pix_fmt',
-            'yuv420p',
-            '-profile:v',
-            c.profile,
-            '-preset',
-            c.preset,
-            '-crf',
-            String(c.crf),
-            '-tune',
-            c.tune,
-            ...hdrContainerArgs,
-            '-x264-params',
-            c.extraParams
-          );
-        } else if (cfg.video.codec === 'libvpx_vp9') {
-          const c = cfg.video.vp9;
-          args.push(
-            '-c:v',
-            'libvpx-vp9',
-            '-pix_fmt',
-            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
-            '-b:v',
-            '0',
-            '-crf',
-            String(c.crf),
-            '-cpu-used',
-            c.preset,
-            '-row-mt',
-            '1',
-            '-tile-columns',
-            '2',
-            '-auto-alt-ref',
-            '1',
-            '-lag-in-frames',
-            '25',
-            '-aq-mode',
-            '2',
-            ...hdrContainerArgs
-          );
-        } else if (cfg.video.codec === 'prores_ks') {
-          const c = cfg.video.prores;
-          args.push(
-            '-c:v',
-            'prores_ks',
-            '-profile:v',
-            c.preset,
-            '-pix_fmt',
-            'yuv422p10le',
-            '-vendor',
-            'apl0',
-            ...hdrContainerArgs
-          );
-        } else {
-          // libsvtav1
-          const c = cfg.video.libsvtav1;
-          args.push(
-            '-c:v',
-            'libsvtav1',
-            '-pix_fmt',
-            sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
-            '-preset',
-            c.preset,
-            '-crf',
-            String(c.crf),
-            ...hdrContainerArgs,
-            '-svtav1-params',
-            c.extraParams
-          );
-        }
+
+          if (cfg.video.codec === 'copy') {
+            vArgs.push('-c:v', 'copy');
+          } else if (cfg.video.codec === 'libx265') {
+            const c = cfg.video.x265;
+            let x265Params = c.extraParams;
+            if (sdrToHdrActive) {
+              const s2h = cfg.hdr.sdrToHdr;
+              const isHlg = s2h.transfer === 'hlg';
+              const peak = Math.max(300, Math.round(s2h.peakNits || 1000));
+              const maxFall = Math.max(100, Math.round(s2h.maxFallNits || 400));
+              const hdrExtra = isHlg
+                ? 'repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:atc-sei=18'
+                : `hdr10=1:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${peak * 10000},1):max-cll=${peak},${maxFall}`;
+              x265Params = x265Params ? `${x265Params}:${hdrExtra}` : hdrExtra;
+            }
+            if (pass === 1 || pass === 2) {
+              const passStr = `pass=${pass}:stats=${escapedX265Stats}`;
+              x265Params = x265Params ? `${x265Params}:${passStr}` : passStr;
+            }
+            vArgs.push(
+              '-c:v',
+              'libx265',
+              '-pix_fmt',
+              sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
+              '-preset',
+              c.preset
+            );
+            if (rateControlMode === 'target_size' && targetVideoKbps) {
+              vArgs.push('-b:v', `${targetVideoKbps}k`);
+            } else {
+              vArgs.push('-crf', String(c.crf));
+            }
+            vArgs.push(...hdrContainerArgs, '-x265-params', x265Params);
+          } else if (cfg.video.codec === 'libx264') {
+            const c = cfg.video.x264;
+            vArgs.push(
+              '-c:v',
+              'libx264',
+              '-pix_fmt',
+              'yuv420p',
+              '-profile:v',
+              c.profile,
+              '-preset',
+              c.preset
+            );
+            if (rateControlMode === 'target_size' && targetVideoKbps) {
+              vArgs.push('-b:v', `${targetVideoKbps}k`);
+            } else {
+              vArgs.push('-crf', String(c.crf));
+            }
+            vArgs.push('-tune', c.tune, ...hdrContainerArgs, '-x264-params', c.extraParams);
+            if (pass === 1 || pass === 2) {
+              vArgs.push('-pass', String(pass), '-passlogfile', passLogPrefix);
+            }
+          } else if (cfg.video.codec === 'libvpx_vp9') {
+            const c = cfg.video.vp9;
+            vArgs.push(
+              '-c:v',
+              'libvpx-vp9',
+              '-pix_fmt',
+              sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p'
+            );
+            if (rateControlMode === 'target_size' && targetVideoKbps) {
+              vArgs.push('-b:v', `${targetVideoKbps}k`);
+            } else {
+              vArgs.push('-b:v', '0', '-crf', String(c.crf));
+            }
+            vArgs.push(
+              '-cpu-used',
+              c.preset,
+              '-row-mt',
+              '1',
+              '-tile-columns',
+              '2',
+              '-auto-alt-ref',
+              '1',
+              '-lag-in-frames',
+              '25',
+              '-aq-mode',
+              '2',
+              ...hdrContainerArgs
+            );
+            if (pass === 1 || pass === 2) {
+              vArgs.push('-pass', String(pass), '-passlogfile', passLogPrefix);
+            }
+          } else if (cfg.video.codec === 'prores_ks') {
+            const c = cfg.video.prores;
+            vArgs.push(
+              '-c:v',
+              'prores_ks',
+              '-profile:v',
+              c.preset,
+              '-pix_fmt',
+              'yuv422p10le',
+              '-vendor',
+              'apl0',
+              ...hdrContainerArgs
+            );
+          } else {
+            // libsvtav1
+            const c = cfg.video.libsvtav1;
+            vArgs.push(
+              '-c:v',
+              'libsvtav1',
+              '-pix_fmt',
+              sdrToHdrActive || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
+              '-preset',
+              c.preset
+            );
+            if (rateControlMode === 'target_size' && targetVideoKbps) {
+              vArgs.push('-b:v', `${targetVideoKbps}k`);
+            } else {
+              vArgs.push('-crf', String(c.crf));
+            }
+            vArgs.push(...hdrContainerArgs, '-svtav1-params', c.extraParams);
+            if (pass === 1 || pass === 2) {
+              vArgs.push('-pass', String(pass), '-passlogfile', passLogPrefix);
+            }
+          }
+          return vArgs;
+        };
 
         const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(1);
-        const finalArgs = [
-          '-y',
-          '-i',
-          cfg.inputPath,
-          ...extraInputArgs,
-          ...args.slice(3),
-          ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
-          finalTmpOut,
-        ];
-        await this.spawnTrackedProcess(job, ffmpegBin, finalArgs, cfg.probe?.durationSec ?? 0, {
-          stageLabel: `Encoding video (${cfg.video.codec})...`,
-          progressRange: [videoProgressStart, 99],
-          taskId: 'video-ff',
-          taskKind: 'video',
-          taskLabel: `Video · ${cfg.video.codec}`,
-        });
+        const supportsTwoPassFfmpeg =
+          isTwoPassVbr &&
+          Boolean(targetVideoKbps) &&
+          cfg.video.codec !== 'copy' &&
+          cfg.video.codec !== 'prores_ks';
+
+        if (supportsTwoPassFfmpeg) {
+          const midPct =
+            Math.round((videoProgressStart + (99 - videoProgressStart) * 0.42) * 10) / 10;
+          const pass1Args = [
+            '-y',
+            '-i',
+            cfg.inputPath,
+            '-map',
+            '0:v:0',
+            ...buildFfmpegCodecArgs(1),
+            '-an',
+            '-sn',
+            '-dn',
+            '-f',
+            'null',
+            nullSink,
+          ];
+          await this.spawnTrackedProcess(job, ffmpegBin, pass1Args, totalDurationSec, {
+            stageLabel: `Encoding video (${cfg.video.codec} Pass 1/2)...`,
+            progressRange: [videoProgressStart, midPct],
+            taskId: 'video-ff-p1',
+            taskKind: 'video',
+            taskLabel: `Video · ${cfg.video.codec} (Pass 1/2)`,
+          });
+          if (job.status !== 'running') return;
+
+          const pass2Args = [
+            '-y',
+            '-i',
+            cfg.inputPath,
+            ...extraInputArgs,
+            '-map',
+            '0:v:0',
+            ...buildFfmpegCodecArgs(2),
+            ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+            finalTmpOut,
+          ];
+          await this.spawnTrackedProcess(job, ffmpegBin, pass2Args, totalDurationSec, {
+            stageLabel: `Encoding video (${cfg.video.codec} Pass 2/2)...`,
+            progressRange: [midPct, 99],
+            taskId: 'video-ff-p2',
+            taskKind: 'video',
+            taskLabel: `Video · ${cfg.video.codec} (Pass 2/2)`,
+            outputPathToStat: finalTmpOut,
+            onProgressBytes: (bytes, curSec) => {
+              this.updateJobSizeEstimate(job, bytes, curSec, totalDurationSec, nonVideoOverhead, {
+                includeNonVideoInBytes: true,
+              });
+            },
+          });
+        } else {
+          const finalArgs = [
+            '-y',
+            '-i',
+            cfg.inputPath,
+            ...extraInputArgs,
+            '-map',
+            '0:v:0',
+            ...buildFfmpegCodecArgs(null),
+            ...this.buildAudioSubtitleChapterArgs(cfg, 0, inputIdxMap),
+            finalTmpOut,
+          ];
+          await this.spawnTrackedProcess(job, ffmpegBin, finalArgs, totalDurationSec, {
+            stageLabel: `Encoding video (${cfg.video.codec})...`,
+            progressRange: [videoProgressStart, 99],
+            taskId: 'video-ff',
+            taskKind: 'video',
+            taskLabel: `Video · ${cfg.video.codec}`,
+            outputPathToStat: cfg.video.codec !== 'copy' ? finalTmpOut : undefined,
+            onProgressBytes:
+              cfg.video.codec !== 'copy'
+                ? (bytes, curSec) => {
+                    this.updateJobSizeEstimate(
+                      job,
+                      bytes,
+                      curSec,
+                      totalDurationSec,
+                      nonVideoOverhead,
+                      { includeNonVideoInBytes: true }
+                    );
+                  }
+                : undefined,
+          });
+        }
         if (job.status === 'running') {
           await commitFinalOutput();
         }
@@ -3995,6 +4628,8 @@ while ($true) { Start-Sleep -Seconds 30 }
       taskId?: string;
       taskKind?: ActiveTaskKind;
       taskLabel?: string;
+      outputPathToStat?: string;
+      onProgressBytes?: (bytes: number, curSec: number) => void;
     }
   ): Promise<void> {
     this.appendLog('cmd', path.basename(binary), `${binary} ${args.join(' ')}`);
@@ -4027,10 +4662,11 @@ while ($true) { Start-Sleep -Seconds 30 }
         const text = stripAnsi(chunk.toString('utf8'));
         errTail = (errTail + text).slice(-2500);
 
-        // Parse FFmpeg progress: time=HH:MM:SS.xx fps=XX speed=X.Xx
+        // Parse FFmpeg progress: time=HH:MM:SS.xx fps=XX speed=X.Xx size=XXXXkB
         const timeMatch = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
         const fpsMatch = text.match(/fps=\s*(\d+(?:\.\d+)?)/);
         const speedMatch = text.match(/speed=\s*(\d+(?:\.\d+)?x)/);
+        const sizeMatch = text.match(/size=\s*(\d+(?:\.\d+)?)\s*(KiB|kB|MiB|MB|B)/i);
 
         if (timeMatch && durationSec > 0) {
           const curSec =
@@ -4060,6 +4696,30 @@ while ($true) { Start-Sleep -Seconds 30 }
             lastPct = pct;
             lastBroadcastMs = now;
             job.progress = pct;
+
+            if (options?.onProgressBytes && curSec > 0) {
+              let bytes = 0;
+              if (sizeMatch) {
+                const rawVal = Number(sizeMatch[1]);
+                const unit = sizeMatch[2].toLowerCase();
+                if (unit === 'kib' || unit === 'kb') bytes = Math.round(rawVal * 1024);
+                else if (unit === 'mib' || unit === 'mb') bytes = Math.round(rawVal * 1024 * 1024);
+                else bytes = Math.round(rawVal);
+              }
+              if (bytes <= 0 && options.outputPathToStat) {
+                try {
+                  if (fs.existsSync(options.outputPathToStat)) {
+                    bytes = fs.statSync(options.outputPathToStat).size;
+                  }
+                } catch {
+                  // ignore stat errors
+                }
+              }
+              if (bytes > 0) {
+                options.onProgressBytes(bytes, curSec);
+              }
+            }
+
             this.broadcastQueue();
           }
         }
@@ -4085,6 +4745,7 @@ while ($true) { Start-Sleep -Seconds 30 }
       queue: this.queue,
       isRunning: this.isRunning,
       isPaused: this.isPaused,
+      oversizedAction: this.oversizedAction,
     });
   }
 }

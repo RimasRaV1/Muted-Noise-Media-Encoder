@@ -3,6 +3,7 @@ import type {
   DeinterlaceMode,
   EncoderConfig,
   MediaProbeInfo,
+  OversizedAction,
   PostQueueAction,
   QueueJob,
   ServerHealth,
@@ -211,6 +212,18 @@ export async function startLocalQueue(): Promise<void> {
 
 export async function pauseLocalQueue(): Promise<void> {
   await fetch('/api/queue/pause', { method: 'POST' });
+}
+
+export async function pauseAndHibernateLocalQueue(): Promise<void> {
+  await fetch('/api/queue/pause-hibernate', { method: 'POST' });
+}
+
+export async function updateLocalQueueSettings(oversizedAction: OversizedAction): Promise<void> {
+  await fetch('/api/queue/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ oversizedAction }),
+  });
 }
 
 export async function stopLocalQueue(): Promise<void> {

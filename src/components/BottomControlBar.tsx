@@ -1,5 +1,5 @@
 import React from 'react';
-import { ListPlus, Pause, Play, Power, Square } from 'lucide-react';
+import { AlertTriangle, ListPlus, Moon, Pause, Play, Power, Square } from 'lucide-react';
 import type {
   ActiveTaskKind,
   ActiveTaskProgress,
@@ -8,6 +8,7 @@ import type {
   QueueJob,
 } from '../types/encoder.ts';
 import type { TranslationDictionary } from '../data/i18n.ts';
+import { formatFileSize } from '../utils/encoderMath.ts';
 
 interface BottomControlBarProps {
   canAdd: boolean;
@@ -22,10 +23,12 @@ interface BottomControlBarProps {
   t: TranslationDictionary;
   onStartOrResume: () => void;
   onPause: () => void;
+  onPauseAndHibernate: () => void;
   onStop: () => void;
   onAddToQueue: () => void;
   onPowerChange: (next: PowerConfig) => void;
   onCancelCountdown: () => void;
+  onExecuteCountdownNow: () => void;
 }
 
 function taskBarColor(kind: ActiveTaskKind): string {
@@ -69,10 +72,12 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
   t,
   onStartOrResume,
   onPause,
+  onPauseAndHibernate,
   onStop,
   onAddToQueue,
   onPowerChange,
   onCancelCountdown,
+  onExecuteCountdownNow,
 }) => {
   const progressPct = activeJob ? Math.min(100, Math.max(0, activeJob.progress)) : 0;
   const activeTasks: ActiveTaskProgress[] = activeJob?.activeTasks?.length
@@ -123,6 +128,18 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
                   </>
                 )}
               </button>
+              {!isPaused && (
+                <button
+                  type="button"
+                  onClick={onPauseAndHibernate}
+                  title={t.pauseAndHibernate}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-medium bg-[#1D1A2B] text-[#C4B5FD] border border-[#3E3563] hover:bg-[#27223B] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  <span className="hidden 2xl:inline">{t.pauseAndHibernate}</span>
+                  <span className="2xl:hidden">Hibernate</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onStop}
@@ -211,14 +228,46 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
                       </span>
                     ) : null}
                   </div>
-                  <span className="font-mono tabular-nums text-[#CBD3DF] whitespace-nowrap shrink-0">
-                    <strong className="text-[#E8ECF2]">{progressPct.toFixed(1)}%</strong> ·{' '}
-                    {activeJob.fps.toFixed(1)} fps · {activeJob.speed} · ETA {activeJob.eta}
+                  <span className="font-mono tabular-nums text-[#CBD3DF] whitespace-nowrap shrink-0 flex items-center gap-1.5">
+                    <span>
+                      <strong className="text-[#E8ECF2]">{progressPct.toFixed(1)}%</strong> ·{' '}
+                      {activeJob.fps.toFixed(1)} fps · {activeJob.speed} · ETA {activeJob.eta}
+                    </span>
+                    {typeof activeJob.estimatedSizeBytes === 'number' &&
+                      activeJob.estimatedSizeBytes > 0 && (
+                        <span
+                          title={
+                            activeJob.oversizedReason ||
+                            (activeJob.avgBitrateKbps
+                              ? `${t.estSizePrefix} ${formatFileSize(activeJob.estimatedSizeBytes)} (${activeJob.avgBitrateKbps.toLocaleString('en-US')} kb/s avg video)`
+                              : undefined)
+                          }
+                          className={`inline-flex items-center gap-1 pl-1.5 border-l border-[#2D3545] ${
+                            activeJob.oversizedState === 'oversized'
+                              ? 'text-[#EF4444] font-semibold'
+                              : activeJob.oversizedState === 'warning'
+                                ? 'text-[#F59E0B] font-semibold'
+                                : 'text-[#9EC5FE]'
+                          }`}
+                        >
+                          {(activeJob.oversizedState === 'oversized' ||
+                            activeJob.oversizedState === 'warning') && (
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                          )}
+                          {t.estSizePrefix} {formatFileSize(activeJob.estimatedSizeBytes)}
+                        </span>
+                      )}
                   </span>
                 </div>
                 <div className="h-2 bg-[#2F3644] rounded-sm overflow-hidden">
                   <div
-                    className="h-full bg-[#7AB7FF] transition-all duration-150"
+                    className={`h-full transition-all duration-150 ${
+                      activeJob.oversizedState === 'oversized'
+                        ? 'bg-[#EF4444]'
+                        : activeJob.oversizedState === 'warning'
+                          ? 'bg-[#F59E0B]'
+                          : 'bg-[#7AB7FF]'
+                    }`}
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
@@ -265,35 +314,51 @@ export const BottomControlBar: React.FC<BottomControlBarProps> = ({
             >
               <option value="none">{t.powerNone}</option>
               <option value="sleep">{t.powerSleep}</option>
+              <option value="hibernate">{t.powerHibernate}</option>
               <option value="shutdown">{t.powerShutdown}</option>
             </select>
           </div>
         </div>
       </footer>
 
-      {/* 60-Second Cancellable Post-Queue Power Countdown Modal */}
+      {/* 60-Second Cancellable Post-Queue / Pause & Hibernate Power Countdown Modal */}
       {countdownSeconds !== null && countdownAction !== 'none' && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-[#161A22] border border-[#384152] rounded-lg p-5 flex flex-col gap-4">
             <div className="flex items-center gap-2.5 text-[#F59E0B]">
-              <Power className="w-5 h-5" />
+              {countdownAction === 'hibernate' ? (
+                <Moon className="w-5 h-5 text-[#C4B5FD]" />
+              ) : (
+                <Power className="w-5 h-5" />
+              )}
               <h3 className="text-base font-semibold text-[#E8ECF2]">{t.powerCountdownTitle}</h3>
             </div>
             <p className="text-sm text-[#CBD3DF]">
-              {countdownAction === 'sleep'
-                ? t.powerCountdownDescSleep
-                : t.powerCountdownDescShutdown}{' '}
+              {countdownAction === 'hibernate'
+                ? t.powerCountdownDescHibernate
+                : countdownAction === 'sleep'
+                  ? t.powerCountdownDescSleep
+                  : t.powerCountdownDescShutdown}{' '}
               <span className="font-mono font-semibold tabular-nums text-[#7AB7FF]">
                 {countdownSeconds} {t.seconds}
               </span>
             </p>
             <div className="h-1.5 bg-[#2A303C] rounded overflow-hidden">
               <div
-                className="h-full bg-[#F59E0B] transition-all duration-1000"
+                className={`h-full transition-all duration-1000 ${
+                  countdownAction === 'hibernate' ? 'bg-[#A78BFA]' : 'bg-[#F59E0B]'
+                }`}
                 style={{ width: `${(countdownSeconds / 60) * 100}%` }}
               />
             </div>
-            <div className="flex justify-end">
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onExecuteCountdownNow}
+                className="px-4 py-2 rounded-md text-sm font-medium bg-[#1D1A2B] text-[#C4B5FD] border border-[#3E3563] hover:bg-[#27223B] cursor-pointer"
+              >
+                {countdownAction === 'hibernate' ? t.powerHibernateNow : t.powerExecuteNow}
+              </button>
               <button
                 type="button"
                 onClick={onCancelCountdown}

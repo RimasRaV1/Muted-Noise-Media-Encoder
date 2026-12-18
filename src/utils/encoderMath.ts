@@ -1,10 +1,202 @@
 import type {
+  AudioTrackConfig,
   CropValues,
   EncoderConfig,
   FilterConfig,
   FlipMode,
+  MediaProbeInfo,
+  RateControlMode,
   RotateMode,
+  TargetSizeConfig,
+  VideoCodec,
 } from '../types/encoder.ts';
+
+export const DEFAULT_TARGET_SIZE_CONFIG: TargetSizeConfig = {
+  mode: 'fixed',
+  value: 4,
+  unit: 'GB',
+  percent: 50,
+};
+
+export interface TargetBitrateBudget {
+  durationSec: number;
+  targetBytes: number;
+  audioBytes: number;
+  audioBitrateKbps: number;
+  subtitleBytes: number;
+  overheadBytes: number;
+  videoBytes: number;
+  videoBitrateKbps: number;
+  clampedToMin: boolean;
+  exceedsAudioBudget: boolean;
+  percentOfSource: number | null;
+}
+
+export function codecSupportsTargetSize(codec: VideoCodec): boolean {
+  return (
+    codec === 'svt_av1_tritium' ||
+    codec === 'libx265' ||
+    codec === 'libx264' ||
+    codec === 'libvpx_vp9' ||
+    codec === 'libsvtav1'
+  );
+}
+
+export function getEffectiveRateControlMode(config: EncoderConfig): RateControlMode {
+  if (!codecSupportsTargetSize(config.video.codec)) return 'crf';
+  return config.video.rateControlMode === 'target_size' ? 'target_size' : 'crf';
+}
+
+export function getVideoPasses(config: EncoderConfig): 1 | 2 {
+  const v = config.video;
+  switch (v.codec) {
+    case 'svt_av1_tritium':
+      return v.tritium.passes === 2 ? 2 : 1;
+    case 'libx265':
+      return v.x265.passes === 2 ? 2 : 1;
+    case 'libx264':
+      return v.x264.passes === 2 ? 2 : 1;
+    case 'libvpx_vp9':
+      return v.vp9.passes === 2 ? 2 : 1;
+    case 'libsvtav1':
+      return v.libsvtav1.passes === 2 ? 2 : 1;
+    default:
+      return 1;
+  }
+}
+
+export function getTargetSizeConfig(config: EncoderConfig): TargetSizeConfig {
+  const ts = config.video.targetSize;
+  return {
+    mode: ts?.mode === 'percent' ? 'percent' : 'fixed',
+    value: typeof ts?.value === 'number' && Number.isFinite(ts.value) && ts.value > 0 ? ts.value : 4,
+    unit: ts?.unit === 'MB' ? 'MB' : 'GB',
+    percent:
+      typeof ts?.percent === 'number' && Number.isFinite(ts.percent)
+        ? Math.min(95, Math.max(5, Math.round(ts.percent)))
+        : 50,
+  };
+}
+
+export function estimateAudioTrackBitrateKbps(
+  track: AudioTrackConfig,
+  probe?: MediaProbeInfo | null
+): number {
+  const channels =
+    track.channelMode === '7.1'
+      ? 8
+      : track.channelMode === '5.1'
+        ? 6
+        : track.channelMode === '2.0'
+          ? 2
+          : track.channelMode === '1.0'
+            ? 1
+            : track.sourceChannels || 2;
+
+  if (track.codec === 'copy') {
+    const probed = probe?.audioTracks.find((a) => a.streamIndex === track.streamIndex);
+    if (probed?.bitrateKbps && probed.bitrateKbps > 0) {
+      return probed.bitrateKbps;
+    }
+    const src = (track.sourceCodec || '').toLowerCase();
+    if (src.includes('truehd') || src.includes('mlp')) return 3200;
+    if (src.includes('dts')) return channels >= 6 ? 1509 : 768;
+    if (src.includes('flac')) return channels >= 6 ? 1800 : 850;
+    if (src.startsWith('pcm')) return channels * 48 * 16;
+    if (src.includes('eac3')) return channels >= 6 ? 640 : 256;
+    if (src.includes('ac3')) return channels >= 6 ? 448 : 192;
+    return channels >= 6 ? 384 : 192;
+  }
+
+  if (track.codec === 'flac') {
+    return channels >= 6 ? 1800 : 850;
+  }
+  if (track.codec === 'pcm_s16le') {
+    return channels * 48 * 16;
+  }
+  return Math.max(32, track.bitrateKbps || 128);
+}
+
+export function estimateNonVideoOverhead(
+  config: EncoderConfig,
+  actualPreEncodedAudioBytes?: Map<number, number>
+): {
+  audioBytes: number;
+  audioBitrateKbps: number;
+  subtitleBytes: number;
+  overheadRatio: number;
+} {
+  const durationSec = Math.max(0, config.probe?.durationSec ?? 0);
+  const enabledAudio = config.audioTracks.filter((a) => a.enabled);
+  let audioBytes = 0;
+  let audioBitrateKbps = 0;
+
+  enabledAudio.forEach((track, outIdx) => {
+    const actualBytes = actualPreEncodedAudioBytes?.get(outIdx);
+    if (typeof actualBytes === 'number' && actualBytes > 0) {
+      audioBytes += actualBytes;
+      if (durationSec > 0) {
+        audioBitrateKbps += Math.round((actualBytes * 8) / (durationSec * 1000));
+      }
+    } else {
+      const kbps = estimateAudioTrackBitrateKbps(track, config.probe);
+      audioBitrateKbps += kbps;
+      audioBytes += Math.round((kbps * 1000 * durationSec) / 8);
+    }
+  });
+
+  const enabledSubs = config.subtitleTracks.filter((s) => s.enabled);
+  let subtitleBytes = 0;
+  for (const sub of enabledSubs) {
+    const c = (sub.codec || '').toLowerCase();
+    const isBitmap = c.includes('pgs') || c.includes('dvd') || c.includes('vobsub') || c.includes('dvb');
+    const subKbps = isBitmap ? 55 : 2;
+    subtitleBytes += Math.round((subKbps * 1000 * durationSec) / 8);
+  }
+
+  const overheadRatio =
+    config.container === 'avi' || config.container === 'mov' ? 0.012 : 0.008;
+
+  return { audioBytes, audioBitrateKbps, subtitleBytes, overheadRatio };
+}
+
+export function computeTargetBitrateBudget(config: EncoderConfig): TargetBitrateBudget | null {
+  const probe = config.probe;
+  if (!probe || probe.durationSec <= 0) return null;
+
+  const ts = getTargetSizeConfig(config);
+  const targetBytes =
+    ts.mode === 'percent'
+      ? Math.round(Math.max(0, probe.fileSizeBytes) * (ts.percent / 100))
+      : Math.round(ts.value * (ts.unit === 'GB' ? 1024 ** 3 : 1024 ** 2));
+
+  if (targetBytes <= 0) return null;
+
+  const { audioBytes, audioBitrateKbps, subtitleBytes, overheadRatio } =
+    estimateNonVideoOverhead(config);
+  const overheadBytes = Math.round(targetBytes * overheadRatio);
+  const rawVideoBytes = targetBytes - overheadBytes - audioBytes - subtitleBytes;
+  const rawVideoKbps = Math.floor((rawVideoBytes * 8) / (probe.durationSec * 1000));
+  const exceedsAudioBudget = rawVideoBytes <= 0 || rawVideoKbps < 100;
+  const videoBitrateKbps = Math.max(100, rawVideoKbps);
+  const videoBytes = Math.round((videoBitrateKbps * 1000 * probe.durationSec) / 8);
+  const percentOfSource =
+    probe.fileSizeBytes > 0 ? Math.round((targetBytes / probe.fileSizeBytes) * 1000) / 10 : null;
+
+  return {
+    durationSec: probe.durationSec,
+    targetBytes,
+    audioBytes,
+    audioBitrateKbps,
+    subtitleBytes,
+    overheadBytes,
+    videoBytes,
+    videoBitrateKbps,
+    clampedToMin: rawVideoKbps < 100,
+    exceedsAudioBudget,
+    percentOfSource,
+  };
+}
 
 export interface PlannedDimensions {
   rotatedWidth: number;
@@ -325,6 +517,9 @@ export interface TritiumParamOptions {
   rpuPath?: string | null;
   hdr10pPath?: string | null;
   includePlaceholderPaths?: boolean;
+  targetBitrateKbps?: number | null;
+  pass?: 1 | 2 | null;
+  statsPath?: string | null;
 }
 
 function splitCliTokens(raw: string): string[] {
@@ -346,14 +541,28 @@ export function buildTritiumParamsArgs(
   const fastDecode = typeof t.fastDecode === 'number' ? t.fastDecode : 0;
   const keyint = typeof t.keyint === 'number' ? t.keyint : -1;
 
-  const args: string[] = [
-    '--preset',
-    String(t.preset),
-    '--crf',
-    String(t.crf),
-    '--tune',
-    String(t.tune),
-  ];
+  const isTargetSize = getEffectiveRateControlMode(config) === 'target_size';
+  const computedBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
+  const resolvedTbr =
+    typeof options.targetBitrateKbps === 'number' && options.targetBitrateKbps > 0
+      ? Math.round(options.targetBitrateKbps)
+      : computedBudget?.videoBitrateKbps ?? null;
+
+  const args: string[] = ['--preset', String(t.preset)];
+
+  if (isTargetSize && resolvedTbr && resolvedTbr > 0) {
+    args.push('--rc', '1', '--tbr', String(resolvedTbr));
+    if (options.pass === 1 || options.pass === 2) {
+      args.push('--pass', String(options.pass));
+      if (options.statsPath) {
+        args.push('--stats', options.statsPath);
+      }
+    }
+  } else {
+    args.push('--crf', String(t.crf));
+  }
+
+  args.push('--tune', String(t.tune));
 
   if (lookahead >= 0) {
     args.push('--lookahead', String(lookahead));
@@ -530,6 +739,10 @@ export function buildCliPreview(config: EncoderConfig): string {
     return `./tools/ffmpeg -i "${input}" -vn -sn -dn ${audioArgs} ${metaFlag}${chapPart} "${output}"`;
   }
 
+  const isTargetSize = getEffectiveRateControlMode(config) === 'target_size';
+  const targetBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
+  const targetKbps = targetBudget?.videoBitrateKbps ?? null;
+
   if (config.video.codec === 'svt_av1_tritium' && config.video.segmentation?.enabled) {
     const seg = config.video.segmentation;
     const perChunkRpu =
@@ -540,12 +753,17 @@ export function buildCliPreview(config: EncoderConfig): string {
       config.probe?.hdr.hasHdr10Plus && config.hdr.strategy === 'keep' && config.hdr.preserveHdr10PlusJson
         ? './temp/job_id/chunks/chunk_XXXX_hdr10p.json'
         : null;
+    const is2Pass = isTargetSize && config.video.tritium.passes === 2 && targetKbps !== null;
     const svtParams = buildTritiumParamsString(config, {
       rpuPath: perChunkRpu,
       hdr10pPath: perChunkHdr10p,
       includePlaceholderPaths: false,
+      targetBitrateKbps: targetKbps,
+      pass: is2Pass ? 2 : null,
+      statsPath: is2Pass ? './temp/job_id/chunks/chunk_XXXX.stat' : null,
     });
     const dynTag = [
+      isTargetSize && targetKbps ? `VBR ${targetKbps}k${is2Pass ? ' · 2-Pass' : ''}` : null,
       perChunkRpu ? 'DV RPU slice' : null,
       perChunkHdr10p ? 'HDR10+ slice' : null,
       sdr2hdr
@@ -559,7 +777,23 @@ export function buildCliPreview(config: EncoderConfig): string {
   }
 
   if (config.video.codec === 'svt_av1_tritium') {
-    return `./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${buildTritiumParamsString(config)} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const is2Pass = isTargetSize && config.video.tritium.passes === 2 && targetKbps !== null;
+    if (is2Pass) {
+      const p1 = buildTritiumParamsString(config, {
+        includePlaceholderPaths: true,
+        targetBitrateKbps: targetKbps,
+        pass: 1,
+        statsPath: './temp/job_id/svt_2pass.stat',
+      });
+      const p2 = buildTritiumParamsString(config, {
+        includePlaceholderPaths: true,
+        targetBitrateKbps: targetKbps,
+        pass: 2,
+        statsPath: './temp/job_id/svt_2pass.stat',
+      });
+      return `[2-Pass VBR] ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p1} -b <NUL> && ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p2} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    }
+    return `./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${buildTritiumParamsString(config, { includePlaceholderPaths: true, targetBitrateKbps: targetKbps })} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   if (config.video.codec === 'copy') {
@@ -569,24 +803,32 @@ export function buildCliPreview(config: EncoderConfig): string {
   if (config.video.codec === 'libx265') {
     const c = config.video.x265;
     const pix = sdr2hdr || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p';
-    return `./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libx265 -pix_fmt ${pix} -preset ${c.preset} -crf ${c.crf}${hdrTagPart} -x265-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const rcFlag = isTargetSize && targetKbps ? `-b:v ${targetKbps}k` : `-crf ${c.crf}`;
+    const passTag = isTargetSize && c.passes === 2 && targetKbps ? '[2-Pass VBR] ' : '';
+    return `${passTag}./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libx265 -pix_fmt ${pix} -preset ${c.preset} ${rcFlag}${hdrTagPart} -x265-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   if (config.video.codec === 'libx264') {
     const c = config.video.x264;
-    return `./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libx264 -pix_fmt yuv420p -profile:v ${c.profile} -preset ${c.preset} -crf ${c.crf} -tune ${c.tune}${hdrTagPart} -x264-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const rcFlag = isTargetSize && targetKbps ? `-b:v ${targetKbps}k` : `-crf ${c.crf}`;
+    const passTag = isTargetSize && c.passes === 2 && targetKbps ? '[2-Pass VBR] ' : '';
+    return `${passTag}./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libx264 -pix_fmt yuv420p -profile:v ${c.profile} -preset ${c.preset} ${rcFlag} -tune ${c.tune}${hdrTagPart} -x264-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   if (config.video.codec === 'libvpx_vp9') {
     const c = config.video.vp9;
     const pix = sdr2hdr || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p';
-    return `./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libvpx-vp9 -pix_fmt ${pix} -b:v 0 -crf ${c.crf} -cpu-used ${c.preset} -row-mt 1 -tile-columns 2 -auto-alt-ref 1 -lag-in-frames 25 -aq-mode 2${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const rcFlag = isTargetSize && targetKbps ? `-b:v ${targetKbps}k` : `-b:v 0 -crf ${c.crf}`;
+    const passTag = isTargetSize && c.passes === 2 && targetKbps ? '[2-Pass VBR] ' : '';
+    return `${passTag}./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libvpx-vp9 -pix_fmt ${pix} ${rcFlag} -cpu-used ${c.preset} -row-mt 1 -tile-columns 2 -auto-alt-ref 1 -lag-in-frames 25 -aq-mode 2${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   if (config.video.codec === 'libsvtav1') {
     const c = config.video.libsvtav1;
     const pix = sdr2hdr || c.bitDepth === 10 ? 'yuv420p10le' : 'yuv420p';
-    return `./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libsvtav1 -pix_fmt ${pix} -preset ${c.preset} -crf ${c.crf}${hdrTagPart} -svtav1-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const rcFlag = isTargetSize && targetKbps ? `-b:v ${targetKbps}k` : `-crf ${c.crf}`;
+    const passTag = isTargetSize && c.passes === 2 && targetKbps ? '[2-Pass VBR] ' : '';
+    return `${passTag}./tools/ffmpeg -i "${input}"${vfPart} -map 0:v:0 -c:v libsvtav1 -pix_fmt ${pix} -preset ${c.preset} ${rcFlag}${hdrTagPart} -svtav1-params "${c.extraParams}" ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   // prores_ks
