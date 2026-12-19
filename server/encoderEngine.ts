@@ -336,18 +336,12 @@ function migrateLegacyJobConfig(job: QueueJob): QueueJob {
 
   const videoCopy = { ...rawVideo };
   if (!videoCopy.segmentation) {
-    const legacyAv1an = videoCopy.av1an as
-      | { enabled?: boolean; workers?: number; resume?: boolean }
-      | undefined;
     videoCopy.segmentation = {
-      enabled: legacyAv1an ? Boolean(legacyAv1an.enabled) : true,
-      workers: Math.min(8, Math.max(1, Number(legacyAv1an?.workers) || 2)),
+      enabled: true,
+      workers: 2,
       chunkDurationSec: 60,
-      autoResume: legacyAv1an ? Boolean(legacyAv1an.resume ?? true) : true,
+      autoResume: true,
     };
-  }
-  if ('av1an' in videoCopy) {
-    delete videoCopy.av1an;
   }
 
   const rawTritium = videoCopy.tritium as Record<string, unknown> | undefined;
