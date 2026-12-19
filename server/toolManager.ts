@@ -112,18 +112,27 @@ export const TOOL_SPECS: ToolSpec[] = [
         ],
     assetPatternsMac: IS_ARM64
       ? [
+          /^macOS_(arm64|aarch64)_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*(arm64|aarch64)(?!.*ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
           /^macOS_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
           /(macos|darwin).*(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
           /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
         ]
       : [
+          /^macOS_x86[-_]64_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
+          /(macos|darwin).*x86[-_]64(?!.*ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
           /^macOS_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
           /(macos|darwin).*x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
           /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
         ],
     assetPatternsLinux: IS_ARM64
-      ? [/^Linux_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i]
+      ? [
+          /^Linux_(arm64|aarch64)_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
+          /^Linux_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
+        ]
       : [
+          /^Linux_x86[-_]64_(?!ffms2).*x86-64-v3.*\.tar\.xz$/i,
+          /^Linux_x86[-_]64_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
           /^Linux_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
           /^Linux_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
         ],
@@ -410,10 +419,10 @@ function runQuickVersion(binaryPath: string, args: string[]): Promise<QuickVersi
       clearTimeout(timer);
       finish({ ok: false, version: '—', error: formatBinaryLaunchError(err) });
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       const trimmedOut = out.trim();
-      if (/panicked at/i.test(trimmedOut) || (code !== null && code !== 0)) {
+      if (signal || /panicked at/i.test(trimmedOut) || (code !== null && code !== 0)) {
         const firstErr = trimmedOut
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -422,8 +431,10 @@ function runQuickVersion(binaryPath: string, args: string[]): Promise<QuickVersi
           ok: false,
           version: '—',
           error: firstErr
-            ? firstErr.slice(0, 140)
-            : `Exited with code ${code}`,
+            ? firstErr.slice(0, 180)
+            : signal
+              ? `Terminated by signal ${signal} (CPU/OS incompatible binary)`
+              : `Exited with code ${code}`,
         });
         return;
       }
@@ -632,10 +643,17 @@ async function extractArchiveSafe(archivePath: string, extractDir: string): Prom
   }
 }
 
-async function resolveDownloadAsset(
+interface DownloadAssetCandidate {
+  name: string;
+  url: string;
+  size?: number;
+  tag?: string;
+}
+
+async function resolveDownloadCandidates(
   spec: ToolSpec,
   onProgress: (stage: 'downloading' | 'extracting', percent: number, msg: string) => void
-): Promise<{ name: string; url: string; size?: number }> {
+): Promise<DownloadAssetCandidate[]> {
   const userAgent = 'MutedNoiseMediaEncoder/1.0';
 
   if (IS_MAC && (spec.id === 'ffmpeg' || spec.id === 'ffprobe')) {
@@ -644,10 +662,12 @@ async function resolveDownloadAsset(
         ? 'https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip'
         : 'https://evermeet.cx/ffmpeg/getrelease/zip';
     onProgress('downloading', 5, `Resolving latest macOS static ${spec.name} build from evermeet.cx...`);
-    return {
-      name: `${spec.id}-macos.zip`,
-      url: endpoint,
-    };
+    return [
+      {
+        name: `${spec.id}-macos.zip`,
+        url: endpoint,
+      },
+    ];
   }
 
   if (spec.customInstaller === 'mkvtoolnix') {
@@ -673,7 +693,7 @@ async function resolveDownloadAsset(
     const ver = versionMatch[1];
     const fileName = `mkvtoolnix-64-bit-${ver}.zip`;
     const url = `https://mkvtoolnix.download/windows/releases/${ver}/${fileName}`;
-    return { name: fileName, url };
+    return [{ name: fileName, url, tag: ver }];
   }
 
   if (!spec.githubRepo) {
@@ -697,32 +717,42 @@ async function resolveDownloadAsset(
     assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
   };
 
+  const perPage = IS_LINUX && spec.id === 'SvtAv1EncApp' ? 30 : 15;
   const listResp = await safeFetchFollowingAllowlist(
-    `https://api.github.com/repos/${spec.githubRepo}/releases?per_page=15`,
+    `https://api.github.com/repos/${spec.githubRepo}/releases?per_page=${perPage}`,
     ghHeaders
   );
   const releases = (await listResp.json()) as GhRelease[];
 
+  const candidates: DownloadAssetCandidate[] = [];
   for (const rel of releases) {
     const assets = rel.assets ?? [];
     if (assets.length === 0) continue;
     for (const pattern of patterns) {
       const found = assets.find((a) => pattern.test(a.name));
       if (found) {
-        return {
+        candidates.push({
           name: found.name,
           url: found.browser_download_url,
           size: found.size,
-        };
+          tag: rel.tag_name,
+        });
+        break;
       }
     }
+  }
+
+  if (candidates.length > 0) {
+    return candidates;
   }
 
   const osLabel = IS_WIN ? 'Windows' : IS_MAC ? 'macOS' : 'Linux';
   const extraHint =
     IS_MAC && spec.id === 'SvtAv1EncApp'
       ? ' You can install SVT-AV1 via Homebrew ("brew install svt-av1") and it will be detected automatically.'
-      : '';
+      : IS_LINUX && spec.id === 'SvtAv1EncApp'
+        ? ' You can install SVT-AV1 via your package manager (e.g. "sudo apt install svt-av1") and it will be detected automatically.'
+        : '';
   throw new Error(
     `No matching ${osLabel} release binary found in ${spec.githubRepo}.${extraHint}`
   );
@@ -735,6 +765,148 @@ export type ToolProgressCallback = (
   logToFile?: boolean
 ) => void;
 
+interface StagedDownloadAttempt {
+  asset: DownloadAssetCandidate;
+  stagedFiles: string[];
+  verify: QuickVersionResult;
+}
+
+async function downloadAndStageCandidate(
+  spec: ToolSpec,
+  toolId: ToolId,
+  asset: DownloadAssetCandidate,
+  attemptDir: string,
+  onProgress: ToolProgressCallback,
+  verboseProgress: boolean
+): Promise<StagedDownloadAttempt> {
+  fs.mkdirSync(attemptDir, { recursive: true });
+  const safeAssetName = path.basename(asset.name).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const archivePath = path.resolve(attemptDir, safeAssetName);
+  const extractDir = path.resolve(attemptDir, 'extracted');
+  fs.mkdirSync(extractDir, { recursive: true });
+
+  const sizeLabel =
+    asset.size && asset.size > 0
+      ? ` (${(asset.size / (1024 * 1024)).toFixed(1)} MB)`
+      : '';
+  const tagSuffix = asset.tag ? ` [${asset.tag}]` : '';
+  onProgress(
+    'downloading',
+    verboseProgress ? 15 : 55,
+    `Downloading ${safeAssetName}${tagSuffix}${sizeLabel}...`,
+    true
+  );
+
+  const dlResp = await safeFetchFollowingAllowlist(asset.url, {
+    'User-Agent': 'MutedNoiseMediaEncoder/1.0',
+  });
+
+  const totalBytes = Number(dlResp.headers.get('content-length') || asset.size || 0);
+  const reader = dlResp.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let lastDlPct = -1;
+  let nextLogMilestone = 25;
+
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        if (verboseProgress && totalBytes > 0) {
+          const dlPct = Math.min(100, Math.round((received / totalBytes) * 100));
+          if (dlPct !== lastDlPct) {
+            lastDlPct = dlPct;
+            const barPct = Math.min(82, 15 + Math.round((dlPct / 100) * 67));
+            const shouldLog = dlPct >= nextLogMilestone;
+            if (shouldLog) {
+              while (nextLogMilestone <= dlPct) {
+                nextLogMilestone += 25;
+              }
+            }
+            onProgress(
+              'downloading',
+              barPct,
+              `Downloading ${safeAssetName} (${dlPct}%)`,
+              shouldLog
+            );
+          }
+        }
+      }
+    }
+  }
+
+  fs.writeFileSync(archivePath, Buffer.concat(chunks));
+
+  onProgress(
+    'extracting',
+    verboseProgress ? 88 : 75,
+    `Extracting ${safeAssetName}${tagSuffix}...`,
+    verboseProgress
+  );
+  const isDirectBinary =
+    safeAssetName.toLowerCase().endsWith('.exe') ||
+    (!safeAssetName.toLowerCase().endsWith('.zip') &&
+      !safeAssetName.toLowerCase().endsWith('.tar.xz') &&
+      !safeAssetName.toLowerCase().endsWith('.tar.gz') &&
+      !safeAssetName.toLowerCase().endsWith('.tgz'));
+
+  const primaryExeName = IS_WIN ? spec.exeWin : spec.exePosix;
+  let stagedFiles: string[] = [];
+
+  if (isDirectBinary) {
+    const stagedPath = path.resolve(extractDir, primaryExeName);
+    fs.copyFileSync(archivePath, stagedPath);
+    stagedFiles = [stagedPath];
+  } else {
+    await extractArchiveSafe(archivePath, extractDir);
+    // For FFmpeg bundles, install both ffmpeg and ffprobe if present
+    const targetBinaries =
+      toolId === 'ffmpeg' || toolId === 'ffprobe'
+        ? IS_WIN
+          ? ['ffmpeg.exe', 'ffprobe.exe']
+          : ['ffmpeg', 'ffprobe']
+        : [primaryExeName];
+
+    const foundFiles = findExtractedBinary(extractDir, targetBinaries);
+    if (foundFiles.length === 0) {
+      return {
+        asset,
+        stagedFiles: [],
+        verify: {
+          ok: false,
+          version: '—',
+          error: `Could not locate ${targetBinaries.join(', ')} inside downloaded archive.`,
+        },
+      };
+    }
+
+    for (const srcFile of foundFiles) {
+      if (!isPathInsideDir(srcFile, extractDir)) {
+        throw new Error('Blocked unsafe extracted path outside staging folder');
+      }
+      stagedFiles.push(srcFile);
+    }
+  }
+
+  for (const file of stagedFiles) {
+    if (!IS_WIN) {
+      fs.chmodSync(file, 0o755);
+    }
+    if (IS_MAC) {
+      await spawnCommand('xattr', ['-d', 'com.apple.quarantine', file]).catch(() => {});
+    }
+  }
+
+  const primaryStaged =
+    stagedFiles.find((f) => path.basename(f).toLowerCase() === primaryExeName.toLowerCase()) ??
+    stagedFiles[0];
+  const verify = await runQuickVersion(primaryStaged, spec.versionArgs);
+  return { asset, stagedFiles, verify };
+}
+
 export async function installOrUpdateTool(
   toolId: ToolId,
   onProgress: ToolProgressCallback
@@ -743,7 +915,7 @@ export async function installOrUpdateTool(
   const spec = TOOL_SPECS.find((s) => s.id === toolId);
   if (!spec) throw new Error(`Unknown tool: ${toolId}`);
 
-  const asset = await resolveDownloadAsset(spec, (stage, percent, msg) =>
+  const candidates = await resolveDownloadCandidates(spec, (stage, percent, msg) =>
     onProgress(stage, percent, msg, true)
   );
 
@@ -755,113 +927,97 @@ export async function installOrUpdateTool(
   fs.mkdirSync(scratchDir, { recursive: true });
 
   try {
-    const safeAssetName = path.basename(asset.name).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const archivePath = path.resolve(scratchDir, safeAssetName);
-    const extractDir = path.resolve(scratchDir, 'extracted');
-    fs.mkdirSync(extractDir, { recursive: true });
+    let selected = await downloadAndStageCandidate(
+      spec,
+      toolId,
+      candidates[0],
+      path.resolve(scratchDir, 'try_0'),
+      onProgress,
+      true
+    );
 
-    const sizeLabel =
-      asset.size && asset.size > 0
-        ? ` (${(asset.size / (1024 * 1024)).toFixed(1)} MB)`
-        : '';
-    onProgress('downloading', 15, `Downloading ${safeAssetName}${sizeLabel}...`, true);
-    const dlResp = await safeFetchFollowingAllowlist(asset.url, {
-      'User-Agent': 'MutedNoiseMediaEncoder/1.0',
-    });
+    // On Linux, newer Uranite/svt-av1-tritium releases may link against newer GLIBC (e.g. GLIBC_2.43)
+    // than Ubuntu LTS / Debian ships. Binary-search older releases to find the newest runnable build.
+    if (
+      !selected.verify.ok &&
+      IS_LINUX &&
+      spec.id === 'SvtAv1EncApp' &&
+      candidates.length > 1 &&
+      /GLIBC_|GLIBCXX_|shared libraries|SIGILL|Terminated by signal/i.test(
+        selected.verify.error || ''
+      )
+    ) {
+      onProgress(
+        'downloading',
+        45,
+        `Latest build incompatible with this Linux system (${selected.verify.error}); searching for newest compatible release...`,
+        true
+      );
 
-    const totalBytes = Number(dlResp.headers.get('content-length') || asset.size || 0);
-    const reader = dlResp.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    let lastDlPct = -1;
-    let nextLogMilestone = 25;
+      let lo = 1;
+      let hi = candidates.length - 1;
+      let bestCompatible: StagedDownloadAttempt | null = null;
+      let attemptCount = 0;
 
-    if (reader) {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          received += value.byteLength;
-          if (totalBytes > 0) {
-            const dlPct = Math.min(100, Math.round((received / totalBytes) * 100));
-            if (dlPct !== lastDlPct) {
-              lastDlPct = dlPct;
-              const barPct = Math.min(82, 15 + Math.round((dlPct / 100) * 67));
-              const shouldLog = dlPct >= nextLogMilestone;
-              if (shouldLog) {
-                while (nextLogMilestone <= dlPct) {
-                  nextLogMilestone += 25;
-                }
-              }
-              onProgress(
-                'downloading',
-                barPct,
-                `Downloading ${safeAssetName} (${dlPct}%)`,
-                shouldLog
-              );
-            }
-          }
+      while (lo <= hi && attemptCount < 6) {
+        const mid = Math.floor((lo + hi) / 2);
+        attemptCount++;
+        const probe = await downloadAndStageCandidate(
+          spec,
+          toolId,
+          candidates[mid],
+          path.resolve(scratchDir, `try_${mid}`),
+          onProgress,
+          false
+        );
+        if (probe.verify.ok) {
+          bestCompatible = probe;
+          hi = mid - 1; // try newer release to get the freshest compatible build
+        } else {
+          lo = mid + 1; // too new for this system's glibc, check older release
         }
+      }
+
+      if (bestCompatible) {
+        selected = bestCompatible;
+        onProgress(
+          'extracting',
+          92,
+          `Found compatible ${spec.name} build (${bestCompatible.asset.tag || bestCompatible.asset.name}) — installing into ./tools/...`,
+          true
+        );
       }
     }
 
-    fs.writeFileSync(archivePath, Buffer.concat(chunks));
+    if (!selected.verify.ok) {
+      const hint =
+        IS_LINUX && spec.id === 'SvtAv1EncApp'
+          ? ' You can also install system SVT-AV1 ("sudo apt install svt-av1") or select "SVT-AV1 (FFmpeg)" in the Video tab.'
+          : '';
+      throw new Error(
+        `${selected.verify.error || `Failed to launch ${spec.name} after installation.`}${hint}`
+      );
+    }
 
-    onProgress('extracting', 88, `Extracting ${safeAssetName} into ./tools/...`, true);
-    const isDirectBinary =
-      safeAssetName.toLowerCase().endsWith('.exe') ||
-      (!safeAssetName.toLowerCase().endsWith('.zip') &&
-        !safeAssetName.toLowerCase().endsWith('.tar.xz') &&
-        !safeAssetName.toLowerCase().endsWith('.tar.gz') &&
-        !safeAssetName.toLowerCase().endsWith('.tgz'));
-
-    if (isDirectBinary) {
-      const destPath = getDefaultToolInstallPath(toolId);
-      fs.copyFileSync(archivePath, destPath);
+    // Install verified binaries atomically into ./tools/
+    for (const srcFile of selected.stagedFiles) {
+      const dest = path.resolve(TOOLS_DIR, path.basename(srcFile));
+      if (!isPathInsideDir(dest, TOOLS_DIR)) {
+        throw new Error('Blocked copy outside ./tools/');
+      }
+      fs.copyFileSync(srcFile, dest);
       if (!IS_WIN) {
-        fs.chmodSync(destPath, 0o755);
+        fs.chmodSync(dest, 0o755);
       }
       if (IS_MAC) {
-        await spawnCommand('xattr', ['-d', 'com.apple.quarantine', destPath]).catch(() => {});
-      }
-    } else {
-      await extractArchiveSafe(archivePath, extractDir);
-      // For FFmpeg bundles, install both ffmpeg and ffprobe if present
-      const targetBinaries =
-        toolId === 'ffmpeg' || toolId === 'ffprobe'
-          ? IS_WIN
-            ? ['ffmpeg.exe', 'ffprobe.exe']
-            : ['ffmpeg', 'ffprobe']
-          : [IS_WIN ? spec.exeWin : spec.exePosix];
-
-      const foundFiles = findExtractedBinary(extractDir, targetBinaries);
-      if (foundFiles.length === 0) {
-        throw new Error(`Could not locate ${targetBinaries.join(', ')} inside downloaded archive.`);
-      }
-
-      for (const srcFile of foundFiles) {
-        if (!isPathInsideDir(srcFile, extractDir)) {
-          throw new Error('Blocked unsafe extracted path outside staging folder');
-        }
-        const dest = path.resolve(TOOLS_DIR, path.basename(srcFile));
-        if (!isPathInsideDir(dest, TOOLS_DIR)) {
-          throw new Error('Blocked copy outside ./tools/');
-        }
-        fs.copyFileSync(srcFile, dest);
-        if (!IS_WIN) {
-          fs.chmodSync(dest, 0o755);
-        }
-        if (IS_MAC) {
-          await spawnCommand('xattr', ['-d', 'com.apple.quarantine', dest]).catch(() => {});
-        }
+        await spawnCommand('xattr', ['-d', 'com.apple.quarantine', dest]).catch(() => {});
       }
     }
 
-    // Verify that the newly installed binary can actually launch on this CPU architecture
+    // Final verification from ./tools/
     const installedPath = findToolBinaryPath(toolId);
     if (!installedPath) {
-      throw new Error('Tool binary not found in ./tools/ after extraction.');
+      throw new Error('Tool binary not found in ./tools/ after installation.');
     }
     const verify = await runQuickVersion(installedPath, spec.versionArgs);
     if (!verify.ok) {
