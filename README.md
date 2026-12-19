@@ -10,7 +10,7 @@ A modern, local-first desktop video & audio encoder built around **keyframe-alig
 
 ---
 
-## Core Strengths / Pagrindiniai privalumai
+## Core Strengths
 
 ### 1. Keyframe-Aligned Segmentation, Crash/Power-Loss Resume & Redo Video Only (Keep Encoded Audio)
 - **Zero-Copy Keyframe Segmentation & Checkpoints:** Splits video cleanly on keyframes (`0 GB` intermediate video copies) across `1–8` parallel `SvtAv1EncApp` workers. Every finished chunk, audio track, and extracted HDR metadata file is saved as an atomic checkpoint — if encoding is paused, interrupted by a crash, or cut off by a power loss, it resumes right where it left off without losing completed work.
@@ -90,15 +90,15 @@ See [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for the complete list
 
 ## Lietuviškas aprašymas (Santrauka)
 
-**Muted Noise Media Encoder** — tai atvirojo kodo (**MIT licencija**) **Windows, macOS ir Linux** darbalaukio (Tauri v2) medijos kodavimo programa.
+**Muted Noise Media Encoder** — tai atvirojo kodo (**MIT licencija**) medijos kodavimo programa **Windows, macOS ir Linux** operacinėms sistemoms (Tauri v2).
 
 ### 2 pagrindiniai privalumai
-1. **Segmentavimas pagal raktinius kadrus, tęsimas po elektros dingimo ar klaidos ir „Perdaryti tik video“ (išsaugant garsą)** — skaido vaizdą be tarpinių gigabaitų kopijų į `1–8` lygiagrečius segmentus ir išsaugo kiekvieną užbaigtą segmentą, garso takelį bei HDR metaduomenis kaip atkūrimo tašką (checkpoint). Jei gyva galutinio failo dydžio prognozė parodo, kad vaizdas bus didesnis už originalą, galite pristabdyti, pakeisti CRF arba pasirinkti tikslinį failo dydį (1-Pass / 2-Pass VBR) ir **perdaryti tik video** — jau užkoduoti garso takeliai ir Dolby Vision / HDR10+ duomenys išsaugomi ir panaudojami iš karto be pakartotinio kodavimo.
+1. **Segmentavimas pagal raktinius kadrus, tęsimas po elektros dingimo, klaidos  ar kompiuterio perkrovimo ir „Perdaryti tik video“ funkcija (išsaugant garsą)** — skaido vaizdą be tarpinių gigabaitų kopijų į `1–8` lygiagrečius segmentus ir išsaugo kiekvieną užbaigtą segmentą, garso takelį bei HDR metaduomenis kaip atkūrimo tašką (checkpoint). Jei gyva galutinio failo dydžio prognozė parodo, kad vaizdas bus didesnis už originalą, galite pristabdyti, pakeisti CRF arba pasirinkti tikslinį failo dydį (1-Pass / 2-Pass VBR) ir **perdaryti tik video** — jau užkoduoti garso takeliai ir Dolby Vision / HDR10+ duomenys išsaugomi ir panaudojami iš karto be pakartotinio kodavimo.
 2. **Paprastas vizualus apkirpimas (Autocrop) ir pasukimas (Rotate)** — gyva kadrų peržiūra, 1 paspaudimo automatinis juodų juostų apkirpimas su **Atšaukti (Undo)**, tempimo rankenėlės tiesiai ant kadro bei pasukimas (`90° CW`, `90° CCW`, `180°`) ir apvertimas, kurie automatiškai pritaiko apkirpimo koordinates ir 16:9 / 9:16 raiškos nustatymus.
 
 ### Kiti privalumai
-- **Tikslinis failo dydis (1-Pass / 2-Pass VBR) ir Pause & Hibernate** — bitreito skaičiuoklė pagal MB/GB ar % nuo originalo, automatinė apsauga nuo per didelio failo (įspėjimas, pauzė arba pauzė + tikra sistemos hibernacija).
-- **Tikra darbalaukio programa Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz`, nuleidimas į dėklą (System Tray) ir saugus išjungimo dialogas.
+- **Tikslinis failo dydis (1-Pass / 2-Pass VBR) ir Pause & Hibernate** — bitreito skaičiuoklė pagal MB/GB ar % nuo originalo, automatinė apsauga nuo per didelio failo (įspėjimas, pauzė arba pauzė + sistemos hibernacija).
+- **Tinka Windows, macOS ir Linux sistemoms** — Windows Installer / Portable ZIP, macOS Apple Silicon & Intel `.dmg`, Linux `.deb` ir Portable `.tar.gz`, nuleidimas į dėklą (System Tray) ir saugus išjungimo dialogas.
 - **Pilnas HDR, Dolby Vision, HDR10+ ir tikras 10-bit SDR → HDR10/HLG** — raktiniams segmentams tikslus Dolby Vision RPU ir HDR10+ išsaugojimas, HDR → SDR (libplacebo/zscale) bei 10 bitų 3D LUT SDR → HDR10 konvertavimas su odos tonų apsauga ir gyva A/B peržiūra.
-- **Tik garso režimas (`Video Codec: None`) ir lygiagretus daugiatakelis garsas** — OPUS (7.1/5.1/2.0/1.0), M4A, MP3, FLAC, WAV, OGG, MKA, subtitrai ir skyriai.
+- **Tik garso režimas (`Video Codec: None`) ir daugiakanalis garsas** — OPUS (7.1/5.1/2.0/1.0), M4A, MP3, FLAC, WAV, OGG, MKA, subtitrai ir skyriai.
 - **Paketinių nustatymų šablonai (`.json`), 1 paspaudimo įrankių diegimas ir 60 kalbų sąsaja.**
