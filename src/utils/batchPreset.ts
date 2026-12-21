@@ -25,7 +25,7 @@ import type {
 
 export const BATCH_PRESET_FORMAT = 'muted-noise-batch-preset' as const;
 export const BATCH_PRESET_SCHEMA_VERSION = 1 as const;
-export const BATCH_PRESET_APP_VERSION = '2026.12.1';
+export const BATCH_PRESET_APP_VERSION = 'v2026-12.3';
 const SAVED_PRESETS_STORAGE_KEY = 'mn_batch_presets_v1';
 const MAX_SAVED_PRESETS = 30;
 

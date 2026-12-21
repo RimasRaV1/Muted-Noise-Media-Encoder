@@ -1,6 +1,6 @@
 # Muted Noise Media Encoder
 
-**Version:** `2026.12.1`  
+**Version:** `v2026-12.3`  
 **License:** [MIT License](./LICENSE) (see [Third-Party Tools & Licenses](./THIRD_PARTY_LICENSES.md))  
 **Platforms:** Windows · macOS (Apple Silicon & Intel) · Linux (Tauri v2 Desktop App)
 
@@ -54,18 +54,18 @@ A modern, local-first desktop video & audio encoder built around **keyframe-alig
 Download the latest version for your operating system from the **[Releases](https://github.com/RimasRaV1/Muted-Noise-Media-Encoder/releases)** page:
 
 ### Windows (x64)
-- **Installer (`MutedNoiseMediaEncoder-2026.12.1-Setup.exe`)** — Standard per-user Windows installer (no Administrator privileges required, avoids Windows Protected Folder restrictions).
-- **Portable (`MutedNoiseMediaEncoder-2026.12.1-Windows-Portable.zip`)** — Extract to any writable folder and run `Muted Noise Media Encoder.exe` directly.
+- **Installer (`MutedNoiseMediaEncoder-v2026-12.3-Setup.exe`)** — Standard per-user Windows installer (no Administrator privileges required, avoids Windows Protected Folder restrictions).
+- **Portable (`MutedNoiseMediaEncoder-v2026-12.3-Windows-Portable.zip`)** — Extract to any writable folder and run `Muted Noise Media Encoder.exe` directly.
 
 ### macOS (Apple Silicon & Intel)
-- **Apple Silicon M1/M2/M3/M4 (`MutedNoiseMediaEncoder-2026.12.1-macOS-AppleSilicon.dmg`)**
-- **Intel Mac (`MutedNoiseMediaEncoder-2026.12.1-macOS-Intel.dmg`)**
+- **Apple Silicon M1/M2/M3/M4 (`MutedNoiseMediaEncoder-v2026-12.3-macOS-AppleSilicon.dmg`)**
+- **Intel Mac (`MutedNoiseMediaEncoder-v2026-12.3-macOS-Intel.dmg`)**
 - Open the `.dmg`, drag **Muted Noise Media Encoder** into **Applications**, and launch.
   *(If macOS Gatekeeper warns on first launch of an unsigned build, right-click the app → **Open**, or run `xattr -cr "/Applications/Muted Noise Media Encoder.app"` once in Terminal.)*
 
 ### Linux (x64)
-- **Ubuntu / Debian / Mint (`MutedNoiseMediaEncoder-2026.12.1-Linux-x64.deb`)** — Install via `sudo apt install ./MutedNoiseMediaEncoder-2026.12.1-Linux-x64.deb`.
-- **Portable (`MutedNoiseMediaEncoder-2026.12.1-Linux-x64-Portable.tar.gz`)** — Extract anywhere and run `./muted-noise-media-encoder` (works on Fedora, Arch, openSUSE, Ubuntu, etc., with `webkit2gtk-4.1` installed).
+- **Ubuntu / Debian / Mint (`MutedNoiseMediaEncoder-v2026-12.3-Linux-x64.deb`)** — Install via `sudo apt install ./MutedNoiseMediaEncoder-v2026-12.3-Linux-x64.deb`.
+- **Portable (`MutedNoiseMediaEncoder-v2026-12.3-Linux-x64-Portable.tar.gz`)** — Extract anywhere and run `./muted-noise-media-encoder` (works on Fedora, Arch, openSUSE, Ubuntu, etc., with `webkit2gtk-4.1` installed).
 
 ### First Launch — Encoding Tools
 Open the **Tools** tab and click **Install Required Tools** to download `FFmpeg`, `FFprobe`, and optional encoders (`SVT-AV1-Tritium`, `MKVToolNix`, `dovi_tool`, `hdr10plus_tool`) in one click. On macOS or Linux, tools installed via Homebrew (`brew install ffmpeg mkvtoolnix svt-av1`) or your system package manager (`sudo apt install ffmpeg mkvtoolnix`) are also detected automatically.

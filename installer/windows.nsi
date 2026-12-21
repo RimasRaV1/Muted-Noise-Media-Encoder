@@ -1,11 +1,14 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2026.12.1"
+  !define APP_VERSION "2026.12.3"
+!endif
+!ifndef APP_DISPLAY_VERSION
+  !define APP_DISPLAY_VERSION "v2026-12.3"
 !endif
 
-Name "Muted Noise Media Encoder ${APP_VERSION}"
-OutFile "..\MutedNoiseMediaEncoder-${APP_VERSION}-Setup.exe"
+Name "Muted Noise Media Encoder ${APP_DISPLAY_VERSION}"
+OutFile "..\MutedNoiseMediaEncoder-${APP_DISPLAY_VERSION}-Setup.exe"
 Unicode True
 
 VIProductVersion "${APP_VERSION}.0"
@@ -13,7 +16,7 @@ VIAddVersionKey "ProductName" "Muted Noise Media Encoder"
 VIAddVersionKey "CompanyName" "Muted Noise"
 VIAddVersionKey "FileDescription" "Muted Noise Media Encoder Installer"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
-VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_DISPLAY_VERSION}"
 
 ; Per-user install into %LOCALAPPDATA% — zero UAC admin prompt and zero Program Files write-protection blocks!
 InstallDir "$LOCALAPPDATA\Muted Noise Media Encoder"
@@ -55,7 +58,7 @@ Section "Muted Noise Media Encoder" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MutedNoiseMediaEncoder" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MutedNoiseMediaEncoder" "DisplayIcon" "$INSTDIR\Muted Noise Media Encoder.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MutedNoiseMediaEncoder" "Publisher" "Muted Noise"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MutedNoiseMediaEncoder" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MutedNoiseMediaEncoder" "DisplayVersion" "${APP_DISPLAY_VERSION}"
 
   ; Start Menu & Desktop shortcuts
   CreateDirectory "$SMPROGRAMS\Muted Noise Media Encoder"

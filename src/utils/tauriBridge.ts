@@ -27,6 +27,8 @@ declare global {
           minimize?: () => Promise<void>;
           close?: () => Promise<void>;
           destroy?: () => Promise<void>;
+          setFullscreen?: (fullscreen: boolean) => Promise<void>;
+          isFullscreen?: () => Promise<boolean>;
         };
       };
     };
@@ -143,6 +145,48 @@ export async function tauriUpdateTrayStatus(tooltip: string, isEncoding: boolean
   const emitted = await emitTauriEvent('app://action-tray-status', { tooltip, isEncoding });
   if (emitted) return;
   await invokeTauri('update_tray_status', { tooltip, isEncoding });
+}
+
+export async function tauriIsFullscreen(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win?.isFullscreen) {
+      return Boolean(await win.isFullscreen());
+    }
+  } catch {
+    // Fall back to standard Web Fullscreen API
+  }
+  return Boolean(typeof document !== 'undefined' && document.fullscreenElement);
+}
+
+export async function tauriSetFullscreen(fullscreen: boolean): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win?.setFullscreen) {
+      await win.setFullscreen(fullscreen);
+      return fullscreen;
+    }
+  } catch {
+    // Fall back to Web Fullscreen API
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    if (fullscreen) {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+      return Boolean(document.fullscreenElement);
+    } else {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+      return false;
+    }
+  } catch {
+    return Boolean(document.fullscreenElement);
+  }
 }
 
 export function listenTauriEvent<T = unknown>(

@@ -1265,7 +1265,7 @@ export default function App() {
               {t.appTitle}
             </span>
             <span className="text-[11px] font-mono text-[#7C869B]">
-              2026.12.1
+              v2026-12.3
             </span>
           </div>
 
@@ -1338,8 +1338,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Scrollable Workspace: Active Tab Panel + Persistent Preview & Filters */}
-      <main className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 flex flex-col gap-4 max-w-[1600px] w-full mx-auto">
+      {/* Main Scrollable Workspace: Active Tab Panel + Expandable Persistent Preview & Filters */}
+      <main className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 flex flex-col gap-4 w-full max-w-[2400px] mx-auto">
         <div className="shrink-0 min-h-[160px]">
           {activeTab === 'files' && (
             <FilesTab
@@ -1453,8 +1453,8 @@ export default function App() {
           )}
         </div>
 
-        {/* Always-Visible Video Preview & Filters Block (FastFlix + Flet Screenshot Layout) */}
-        <div className="shrink-0 pt-2 border-t border-[#232833]">
+        {/* Always-Visible Video Preview & Filters Block — expands vertically & horizontally with window */}
+        <div className="flex-1 min-h-[340px] flex flex-col pt-2 border-t border-[#232833]">
           <PreviewFiltersPanel
             probe={config.probe}
             hdr={config.hdr}

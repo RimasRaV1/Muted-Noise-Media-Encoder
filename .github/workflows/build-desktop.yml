@@ -51,7 +51,9 @@ jobs:
       - name: Assemble Windows Installer (Setup.exe) and Portable ZIP
         shell: pwsh
         run: |
-          $appVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $appVersion = $pkg.version
+          $displayVersion = if ($pkg.displayVersion) { $pkg.displayVersion } else { $appVersion }
           $nodeExe = (Get-Command node).Source
 
           # 1) Stage clean runtime payload for NSIS Installer (installs into %LOCALAPPDATA%\Muted Noise Media Encoder)
@@ -82,7 +84,7 @@ jobs:
           }
           if (-not $makensis) { throw "Could not locate makensis.exe after installation!" }
 
-          & $makensis "/DAPP_VERSION=$appVersion" "installer/windows.nsi"
+          & $makensis "/DAPP_VERSION=$appVersion" "/DAPP_DISPLAY_VERSION=$displayVersion" "installer/windows.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS installer compilation failed!" }
 
           # 2) Stage Portable ZIP package (includes portable.txt so unzipping to D:\... keeps data local if writable)
@@ -92,7 +94,7 @@ jobs:
           Copy-Item -Recurse "$instStage/runtime/*" "$portStage/runtime/"
           "Keep this file to store tools/temp/logs/session.json next to the EXE when the folder is writable." | Set-Content "$portStage/portable.txt" -Encoding UTF8
 
-          Compress-Archive -Path "$portStage/*" -DestinationPath "MutedNoiseMediaEncoder-$appVersion-Windows-Portable.zip" -Force
+          Compress-Archive -Path "$portStage/*" -DestinationPath "MutedNoiseMediaEncoder-$displayVersion-Windows-Portable.zip" -Force
 
       - name: Upload Windows Installer (.exe) artifact
         uses: actions/upload-artifact@v4
@@ -155,6 +157,7 @@ jobs:
         run: |
           set -euo pipefail
           APP_VERSION=$(node -p "require('./package.json').version")
+          DISPLAY_VERSION=$(node -p "const p = require('./package.json'); p.displayVersion || p.version")
           NODE_VER=$(node -v)
 
           package_macos() {
@@ -220,7 +223,7 @@ jobs:
               -srcfolder "${WORK_DIR}/dmg" \
               -ov \
               -format UDZO \
-              "MutedNoiseMediaEncoder-${APP_VERSION}-macOS-${ARCH_LABEL}.dmg"
+              "MutedNoiseMediaEncoder-${DISPLAY_VERSION}-macOS-${ARCH_LABEL}.dmg"
           }
 
           package_macos "aarch64-apple-darwin" "arm64" "AppleSilicon"
@@ -296,6 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           APP_VERSION=$(node -p "require('./package.json').version")
+          DISPLAY_VERSION=$(node -p "const p = require('./package.json'); p.displayVersion || p.version")
           NODE_BIN=$(which node)
 
           # 1) Build Debian/Ubuntu .deb package
@@ -343,7 +347,7 @@ jobs:
            conversion, audio-only mode, and 60-language UI.
           EOF
 
-          dpkg-deb --build --root-owner-group "${DEB_STAGE}" "MutedNoiseMediaEncoder-${APP_VERSION}-Linux-x64.deb"
+          dpkg-deb --build --root-owner-group "${DEB_STAGE}" "MutedNoiseMediaEncoder-${DISPLAY_VERSION}-Linux-x64.deb"
 
           # 2) Build Linux Portable .tar.gz archive (for Arch, Fedora, openSUSE, Ubuntu, etc.)
           PORT_ROOT="release-linux-portable"
@@ -360,7 +364,7 @@ jobs:
           cp "src-tauri/icons/icon.png" "${PORT_DIR}/icon.png"
           echo "Keep this file to store tools/temp/logs/session.json next to the binary when the folder is writable." > "${PORT_DIR}/portable.txt"
 
-          tar -czf "MutedNoiseMediaEncoder-${APP_VERSION}-Linux-x64-Portable.tar.gz" -C "${PORT_ROOT}" "MutedNoiseMediaEncoder"
+          tar -czf "MutedNoiseMediaEncoder-${DISPLAY_VERSION}-Linux-x64-Portable.tar.gz" -C "${PORT_ROOT}" "MutedNoiseMediaEncoder"
 
       - name: Upload Linux Debian/Ubuntu (.deb) artifact
         uses: actions/upload-artifact@v4
