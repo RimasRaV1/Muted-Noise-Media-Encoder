@@ -14,6 +14,7 @@ import {
   TRITIUM_TEMPLATES,
 } from '../../data/presets.ts';
 import type {
+  CalibrationAnalysisMode,
   EncoderConfig,
   FfmpegCodecSettings,
   RateControlMode,
@@ -21,6 +22,7 @@ import type {
   TargetSizeConfig,
   TargetSizeUnit,
   TritiumSettings,
+  TritiumTargetStrategy,
   TritiumTemplate,
   VideoCodec,
   VideoConfig,
@@ -30,8 +32,10 @@ import {
   codecSupportsTargetSize,
   computeTargetBitrateBudget,
   formatFileSize,
+  getCalibrationAnalysisMode,
   getEffectiveRateControlMode,
   getTargetSizeConfig,
+  getTritiumTargetStrategy,
   getVideoPasses,
 } from '../../utils/encoderMath.ts';
 
@@ -185,6 +189,12 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
     [config, isTargetSizeMode]
   );
   const currentPasses: 1 | 2 = getVideoPasses(config);
+  const tritiumStrategy: TritiumTargetStrategy = getTritiumTargetStrategy(config);
+  const calibrationMode: CalibrationAnalysisMode = getCalibrationAnalysisMode(config);
+  const isTritiumFull2Pass =
+    isTargetSizeMode &&
+    video.codec === 'svt_av1_tritium' &&
+    tritiumStrategy === 'full_2pass_vbr';
 
   const handleRateControlChange = (nextMode: RateControlMode) => {
     onVideoChange({
@@ -201,6 +211,21 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
       targetSize: {
         ...targetSizeCfg,
         ...patch,
+      },
+    });
+  };
+
+  const handleTritiumStrategyChange = (nextStrategy: TritiumTargetStrategy) => {
+    onVideoChange({
+      ...video,
+      rateControlMode: 'target_size',
+      targetSize: {
+        ...targetSizeCfg,
+        tritiumStrategy: nextStrategy,
+      },
+      tritium: {
+        ...video.tritium,
+        passes: nextStrategy === 'full_2pass_vbr' ? 2 : 1,
       },
     });
   };
@@ -397,18 +422,61 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                   </div>
                 )}
 
-                {/* 1-Pass / 2-Pass VBR */}
-                <div className="mn-field w-[115px]">
-                  <label className="mn-field-label mn-field-label-surface">{t.passesLabel}</label>
-                  <select
-                    className="mn-input mn-select font-mono"
-                    value={currentPasses}
-                    onChange={(e) => handleActivePassesChange(Number(e.target.value) === 2 ? 2 : 1)}
-                  >
-                    <option value={1}>1-Pass VBR</option>
-                    <option value={2}>2-Pass VBR</option>
-                  </select>
-                </div>
+                {/* SVT-AV1-Tritium Strategy & Analysis Depth vs FFmpeg 1-Pass/2-Pass VBR */}
+                {video.codec === 'svt_av1_tritium' ? (
+                  <>
+                    <div className="mn-field w-[235px]">
+                      <label className="mn-field-label mn-field-label-surface">
+                        {t.targetStrategyLabel}
+                      </label>
+                      <select
+                        className="mn-input mn-select text-xs"
+                        value={tritiumStrategy}
+                        onChange={(e) =>
+                          handleTritiumStrategyChange(e.target.value as TritiumTargetStrategy)
+                        }
+                      >
+                        <option value="global_crf">{t.strategyGlobalCrf}</option>
+                        <option value="full_2pass_vbr">{t.strategyFull2PassVbr}</option>
+                        <option value="vbr_1pass">{t.strategyVbr1Pass}</option>
+                      </select>
+                    </div>
+
+                    {tritiumStrategy === 'global_crf' && (
+                      <div className="mn-field w-[205px]">
+                        <label className="mn-field-label mn-field-label-surface">
+                          {t.calibrationModeLabel}
+                        </label>
+                        <select
+                          className="mn-input mn-select text-xs"
+                          value={calibrationMode}
+                          onChange={(e) =>
+                            updateTargetSize({
+                              calibrationMode: e.target.value as CalibrationAnalysisMode,
+                            })
+                          }
+                        >
+                          <option value="fast_sample">{t.calibrationFastSample}</option>
+                          <option value="full_scan">{t.calibrationFullScan}</option>
+                        </select>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="mn-field w-[115px]">
+                    <label className="mn-field-label mn-field-label-surface">{t.passesLabel}</label>
+                    <select
+                      className="mn-input mn-select font-mono"
+                      value={currentPasses}
+                      onChange={(e) =>
+                        handleActivePassesChange(Number(e.target.value) === 2 ? 2 : 1)
+                      }
+                    >
+                      <option value={1}>1-Pass VBR</option>
+                      <option value={2}>2-Pass VBR</option>
+                    </select>
+                  </div>
+                )}
 
                 {/* Quick Presets */}
                 <div className="flex flex-wrap items-center gap-1 ml-auto">
@@ -527,6 +595,20 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                   {t.targetSizeLoadFileHint}
                 </div>
               )}
+
+              {/* Tritium Target Strategy Inline Context Notice */}
+              {video.codec === 'svt_av1_tritium' && tritiumStrategy === 'full_2pass_vbr' && (
+                <div className="rounded-md border border-[#52401B] bg-[#231D12] px-3 py-2 flex items-start gap-2 text-[11px] text-[#F5C16C] leading-relaxed">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F59E0B]" />
+                  <span>{t.full2PassNoChunksNotice}</span>
+                </div>
+              )}
+              {video.codec === 'svt_av1_tritium' && tritiumStrategy === 'global_crf' && (
+                <div className="rounded-md border border-[#223047] bg-[#10151E] px-3 py-2 flex items-start gap-2 text-[11px] text-[#9EB5D6] leading-relaxed">
+                  <Gauge className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#7AB7FF]" />
+                  <span>{t.globalCrfHint}</span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -613,9 +695,10 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                 />
               </div>
 
-              <div className="mn-field">
+              <div className={`mn-field ${isTargetSizeMode ? 'opacity-45' : ''}`}>
                 <label className="mn-field-label mn-field-label-surface">{t.passesLabel}</label>
                 <select
+                  disabled={isTargetSizeMode}
                   className="mn-input mn-select font-mono"
                   value={video.tritium.passes}
                   onChange={(e) =>
@@ -870,9 +953,14 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
                 <Layers className="w-3.5 h-3.5 text-[#7AB7FF]" />
                 <h4 className="text-xs font-semibold text-[#E8ECF2]">{t.segmentationSection}</h4>
               </div>
-              <label className="inline-flex items-center gap-2 text-xs text-[#7AB7FF] font-medium cursor-pointer">
+              <label
+                className={`inline-flex items-center gap-2 text-xs text-[#7AB7FF] font-medium ${
+                  isTritiumFull2Pass ? 'opacity-45 pointer-events-none' : 'cursor-pointer'
+                }`}
+              >
                 <input
                   type="checkbox"
+                  disabled={isTritiumFull2Pass}
                   className="accent-[#7AB7FF]"
                   checked={segmentation.enabled}
                   onChange={(e) => updateSegmentation({ enabled: e.target.checked })}
@@ -881,9 +969,18 @@ export const VideoTab: React.FC<VideoTabProps> = ({ config, t, onVideoChange }) 
               </label>
             </div>
 
+            {isTritiumFull2Pass && (
+              <div className="rounded-md border border-[#52401B] bg-[#231D12] px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-[#F5C16C]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#F59E0B]" />
+                <span>{t.segmentationBypassed2Pass}</span>
+              </div>
+            )}
+
             <div
               className={`flex flex-col gap-3 transition-opacity ${
-                segmentation.enabled ? 'opacity-100' : 'opacity-45 pointer-events-none'
+                segmentation.enabled && !isTritiumFull2Pass
+                  ? 'opacity-100'
+                  : 'opacity-45 pointer-events-none'
               }`}
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

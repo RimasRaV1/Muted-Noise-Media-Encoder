@@ -438,6 +438,8 @@ export function createDefaultEncoderConfig(probe: MediaProbeInfo | null = null):
         value: 4,
         unit: 'GB',
         percent: 50,
+        tritiumStrategy: 'global_crf',
+        calibrationMode: 'fast_sample',
       },
       tritium: {
         ...TRITIUM_TEMPLATES.good_quality,

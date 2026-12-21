@@ -1,5 +1,6 @@
 import type {
   AudioTrackConfig,
+  CalibrationAnalysisMode,
   CropValues,
   EncoderConfig,
   FilterConfig,
@@ -8,6 +9,7 @@ import type {
   RateControlMode,
   RotateMode,
   TargetSizeConfig,
+  TritiumTargetStrategy,
   VideoCodec,
 } from '../types/encoder.ts';
 
@@ -16,6 +18,8 @@ export const DEFAULT_TARGET_SIZE_CONFIG: TargetSizeConfig = {
   value: 4,
   unit: 'GB',
   percent: 50,
+  tritiumStrategy: 'global_crf',
+  calibrationMode: 'fast_sample',
 };
 
 export interface TargetBitrateBudget {
@@ -65,6 +69,18 @@ export function getVideoPasses(config: EncoderConfig): 1 | 2 {
   }
 }
 
+export function getTritiumTargetStrategy(config: EncoderConfig): TritiumTargetStrategy {
+  const s = config.video.targetSize?.tritiumStrategy;
+  if (s === 'full_2pass_vbr' || s === 'vbr_1pass' || s === 'global_crf') {
+    return s;
+  }
+  return 'global_crf';
+}
+
+export function getCalibrationAnalysisMode(config: EncoderConfig): CalibrationAnalysisMode {
+  return config.video.targetSize?.calibrationMode === 'full_scan' ? 'full_scan' : 'fast_sample';
+}
+
 export function getTargetSizeConfig(config: EncoderConfig): TargetSizeConfig {
   const ts = config.video.targetSize;
   return {
@@ -75,6 +91,13 @@ export function getTargetSizeConfig(config: EncoderConfig): TargetSizeConfig {
       typeof ts?.percent === 'number' && Number.isFinite(ts.percent)
         ? Math.min(95, Math.max(5, Math.round(ts.percent)))
         : 50,
+    tritiumStrategy:
+      ts?.tritiumStrategy === 'full_2pass_vbr' ||
+      ts?.tritiumStrategy === 'vbr_1pass' ||
+      ts?.tritiumStrategy === 'global_crf'
+        ? ts.tritiumStrategy
+        : 'global_crf',
+    calibrationMode: ts?.calibrationMode === 'full_scan' ? 'full_scan' : 'fast_sample',
   };
 }
 
@@ -520,6 +543,9 @@ export interface TritiumParamOptions {
   targetBitrateKbps?: number | null;
   pass?: 1 | 2 | null;
   statsPath?: string | null;
+  crfOverride?: number | null;
+  presetOverride?: number | null;
+  forceCrfMode?: boolean;
 }
 
 function splitCliTokens(raw: string): string[] {
@@ -542,16 +568,34 @@ export function buildTritiumParamsArgs(
   const keyint = typeof t.keyint === 'number' ? t.keyint : -1;
 
   const isTargetSize = getEffectiveRateControlMode(config) === 'target_size';
-  const computedBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
+  const tritiumStrategy = getTritiumTargetStrategy(config);
+  const useVbrMode =
+    !options.forceCrfMode &&
+    options.crfOverride === undefined &&
+    isTargetSize &&
+    tritiumStrategy !== 'global_crf';
+  const computedBudget = useVbrMode ? computeTargetBitrateBudget(config) : null;
   const resolvedTbr =
     typeof options.targetBitrateKbps === 'number' && options.targetBitrateKbps > 0
       ? Math.round(options.targetBitrateKbps)
       : computedBudget?.videoBitrateKbps ?? null;
 
-  const args: string[] = ['--preset', String(t.preset)];
+  const activePreset =
+    typeof options.presetOverride === 'number' && Number.isFinite(options.presetOverride)
+      ? Math.min(13, Math.max(0, Math.round(options.presetOverride)))
+      : t.preset;
 
-  if (isTargetSize && resolvedTbr && resolvedTbr > 0) {
+  const args: string[] = ['--preset', String(activePreset)];
+
+  if (useVbrMode && resolvedTbr && resolvedTbr > 0) {
     args.push('--rc', '1', '--tbr', String(resolvedTbr));
+    const extraLower = (t.extraParams || '').toLowerCase();
+    if (!extraLower.includes('--overshoot-pct')) {
+      args.push('--overshoot-pct', '100');
+    }
+    if (!extraLower.includes('--undershoot-pct')) {
+      args.push('--undershoot-pct', '50');
+    }
     if (options.pass === 1 || options.pass === 2) {
       args.push('--pass', String(options.pass));
       if (options.statsPath) {
@@ -559,7 +603,11 @@ export function buildTritiumParamsArgs(
       }
     }
   } else {
-    args.push('--crf', String(t.crf));
+    const activeCrf =
+      typeof options.crfOverride === 'number' && Number.isFinite(options.crfOverride)
+        ? Math.min(63, Math.max(1, Math.round(options.crfOverride)))
+        : t.crf;
+    args.push('--crf', String(activeCrf));
   }
 
   args.push('--tune', String(t.tune));
@@ -743,7 +791,18 @@ export function buildCliPreview(config: EncoderConfig): string {
   const targetBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
   const targetKbps = targetBudget?.videoBitrateKbps ?? null;
 
-  if (config.video.codec === 'svt_av1_tritium' && config.video.segmentation?.enabled) {
+  const tritiumStrategy = getTritiumTargetStrategy(config);
+  const calMode = getCalibrationAnalysisMode(config);
+  const forceFullFile2Pass =
+    config.video.codec === 'svt_av1_tritium' &&
+    isTargetSize &&
+    tritiumStrategy === 'full_2pass_vbr';
+
+  if (
+    config.video.codec === 'svt_av1_tritium' &&
+    config.video.segmentation?.enabled &&
+    !forceFullFile2Pass
+  ) {
     const seg = config.video.segmentation;
     const perChunkRpu =
       config.probe?.hdr.hasDolbyVision && config.hdr.strategy === 'keep' && config.hdr.preserveDolbyVisionRpu
@@ -753,17 +812,23 @@ export function buildCliPreview(config: EncoderConfig): string {
       config.probe?.hdr.hasHdr10Plus && config.hdr.strategy === 'keep' && config.hdr.preserveHdr10PlusJson
         ? './temp/job_id/chunks/chunk_XXXX_hdr10p.json'
         : null;
-    const is2Pass = isTargetSize && config.video.tritium.passes === 2 && targetKbps !== null;
+    const isGlobalCrf = isTargetSize && tritiumStrategy === 'global_crf';
     const svtParams = buildTritiumParamsString(config, {
       rpuPath: perChunkRpu,
       hdr10pPath: perChunkHdr10p,
       includePlaceholderPaths: false,
-      targetBitrateKbps: targetKbps,
-      pass: is2Pass ? 2 : null,
-      statsPath: is2Pass ? './temp/job_id/chunks/chunk_XXXX.stat' : null,
-    });
+      targetBitrateKbps: isGlobalCrf ? null : targetKbps,
+      forceCrfMode: isGlobalCrf,
+    }).replace(
+      isGlobalCrf ? `--crf ${config.video.tritium.crf}` : '\0',
+      isGlobalCrf ? '--crf <calibrated>' : '\0'
+    );
     const dynTag = [
-      isTargetSize && targetKbps ? `VBR ${targetKbps}k${is2Pass ? ' · 2-Pass' : ''}` : null,
+      isGlobalCrf
+        ? `Global CRF (${calMode === 'full_scan' ? 'Full Scan' : 'Fast Sample'}${targetKbps ? ` → ~${targetKbps}k` : ''})`
+        : isTargetSize && targetKbps
+          ? `1-Pass VBR ${targetKbps}k`
+          : null,
       perChunkRpu ? 'DV RPU slice' : null,
       perChunkHdr10p ? 'HDR10+ slice' : null,
       sdr2hdr
@@ -777,7 +842,8 @@ export function buildCliPreview(config: EncoderConfig): string {
   }
 
   if (config.video.codec === 'svt_av1_tritium') {
-    const is2Pass = isTargetSize && config.video.tritium.passes === 2 && targetKbps !== null;
+    const is2Pass = isTargetSize && tritiumStrategy === 'full_2pass_vbr' && targetKbps !== null;
+    const isGlobalCrf = isTargetSize && tritiumStrategy === 'global_crf';
     if (is2Pass) {
       const p1 = buildTritiumParamsString(config, {
         includePlaceholderPaths: true,
@@ -791,9 +857,20 @@ export function buildCliPreview(config: EncoderConfig): string {
         pass: 2,
         statsPath: './temp/job_id/svt_2pass.stat',
       });
-      return `[2-Pass VBR] ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p1} -b <NUL> && ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p2} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+      return `[Full-File 2-Pass VBR · No Chunks] ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p1} -b <NUL> && ./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${p2} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
     }
-    return `./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${buildTritiumParamsString(config, { includePlaceholderPaths: true, targetBitrateKbps: targetKbps })} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
+    const singleParams = buildTritiumParamsString(config, {
+      includePlaceholderPaths: true,
+      targetBitrateKbps: isGlobalCrf ? null : targetKbps,
+      forceCrfMode: isGlobalCrf,
+    }).replace(
+      isGlobalCrf ? `--crf ${config.video.tritium.crf}` : '\0',
+      isGlobalCrf ? '--crf <calibrated>' : '\0'
+    );
+    const prefix = isGlobalCrf
+      ? `[Global CRF Calibration · ${calMode === 'full_scan' ? 'Full Scan' : 'Fast Sample'}] `
+      : '';
+    return `${prefix}./tools/ffmpeg -i "${input}"${vfPart} -pix_fmt yuv420p10le -f yuv4mpegpipe - | ./tools/SvtAv1EncApp -i stdin ${singleParams} -b ./temp/job_id/video.ivf && ./tools/ffmpeg -y -i ./temp/job_id/video.ivf -i "${input}" -map 0:v:0 -c:v copy${hdrTagPart} ${audioArgs} ${subArgs} ${chapterFlag} "${output}"`;
   }
 
   if (config.video.codec === 'copy') {

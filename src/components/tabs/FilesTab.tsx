@@ -10,6 +10,7 @@ import {
   formatDuration,
   formatFileSize,
   getEffectiveRateControlMode,
+  getTritiumTargetStrategy,
   getVideoPasses,
 } from '../../utils/encoderMath.ts';
 
@@ -66,7 +67,23 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       : null;
 
     if (v.codec === 'svt_av1_tritium') {
-      const rateText = vbrSuffix ?? `CRF ${v.tritium.crf}`;
+      if (isTargetSize) {
+        const strategy = getTritiumTargetStrategy(config);
+        const targetLabel = budget ? `Target ${formatFileSize(budget.targetBytes)}` : 'Target Size';
+        const kbpsLabel = budget ? `${budget.videoBitrateKbps}k` : 'auto';
+        if (strategy === 'full_2pass_vbr') {
+          return `SVT-AV1-Tritium · Preset ${v.tritium.preset} · Full 2-Pass VBR ${kbpsLabel} · ${targetLabel}`;
+        }
+        const rateText =
+          strategy === 'global_crf'
+            ? `Global CRF (~${kbpsLabel}) · ${targetLabel}`
+            : `1-Pass VBR ${kbpsLabel} · ${targetLabel}`;
+        const segText = v.segmentation?.enabled
+          ? `Preset ${v.tritium.preset} · ${rateText} · ${v.segmentation.workers}w (~${v.segmentation.chunkDurationSec}s seg)`
+          : `Direct · Preset ${v.tritium.preset} · ${rateText}`;
+        return `SVT-AV1-Tritium · ${segText}`;
+      }
+      const rateText = `CRF ${v.tritium.crf}`;
       const segText = v.segmentation?.enabled
         ? `Preset ${v.tritium.preset} · ${rateText} · ${v.segmentation.workers}w (~${v.segmentation.chunkDurationSec}s seg)`
         : `Direct · Preset ${v.tritium.preset} · ${rateText}`;

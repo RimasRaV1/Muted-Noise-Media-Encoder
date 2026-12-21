@@ -86,6 +86,8 @@ export type OversizedAction = 'warn' | 'pause' | 'pause_hibernate';
 export type RateControlMode = 'crf' | 'target_size';
 export type TargetSizeMode = 'fixed' | 'percent';
 export type TargetSizeUnit = 'MB' | 'GB';
+export type TritiumTargetStrategy = 'global_crf' | 'full_2pass_vbr' | 'vbr_1pass';
+export type CalibrationAnalysisMode = 'fast_sample' | 'full_scan';
 export type OversizedState = 'normal' | 'warning' | 'oversized';
 
 export interface TargetSizeConfig {
@@ -93,6 +95,8 @@ export interface TargetSizeConfig {
   value: number;
   unit: TargetSizeUnit;
   percent: number;
+  tritiumStrategy?: TritiumTargetStrategy;
+  calibrationMode?: CalibrationAnalysisMode;
 }
 
 export interface AudioTrackProbe {

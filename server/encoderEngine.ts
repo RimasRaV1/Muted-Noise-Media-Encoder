@@ -11,7 +11,9 @@ import {
   computeTargetBitrateBudget,
   estimateNonVideoOverhead,
   formatFileSize,
+  getCalibrationAnalysisMode,
   getEffectiveRateControlMode,
+  getTritiumTargetStrategy,
   getVideoPasses,
   isSdrToHdrActive,
 } from '../src/utils/encoderMath.ts';
@@ -20,6 +22,7 @@ import type {
   ActiveTaskKind,
   ActiveTaskProgress,
   AudioTrackConfig,
+  CalibrationAnalysisMode,
   CropValues,
   DeinterlaceMode,
   EncoderConfig,
@@ -165,6 +168,9 @@ interface JobCheckpoint {
   segments: SegmentPlanItem[] | null;
   completedChunks: number[];
   encodedVideoPath: string | null;
+  calibratedGlobalCrf?: number | null;
+  calibrationMode?: CalibrationAnalysisMode | null;
+  chunkComplexityWeights?: number[] | null;
   lastError?: string | null;
   updatedAt: string;
 }
@@ -1231,12 +1237,30 @@ export class EncoderEngine {
     const targetBudget = isTargetSize ? computeTargetBitrateBudget(config) : null;
     const passTag = isTargetSize && getVideoPasses(config) === 2 ? ' 2-Pass' : '';
     const vbrTag = targetBudget ? `${targetBudget.videoBitrateKbps}k${passTag}` : `VBR${passTag}`;
+    const tritiumStrat =
+      config.video.codec === 'svt_av1_tritium' && isTargetSize
+        ? getTritiumTargetStrategy(config)
+        : null;
+    const tritiumTargetTag =
+      tritiumStrat === 'global_crf'
+        ? targetBudget
+          ? `Global CRF ~${targetBudget.videoBitrateKbps}k`
+          : 'Global CRF'
+        : tritiumStrat === 'full_2pass_vbr'
+          ? targetBudget
+            ? `${targetBudget.videoBitrateKbps}k Full 2-Pass`
+            : 'Full 2-Pass VBR'
+          : targetBudget
+            ? `${targetBudget.videoBitrateKbps}k 1-Pass`
+            : '1-Pass VBR';
+    const tritiumUsesChunks =
+      Boolean(config.video.segmentation?.enabled) && tritiumStrat !== 'full_2pass_vbr';
     const codecSummary = isAudioOnly
       ? `Audio Only (${audioCodecText})`
       : config.video.codec === 'svt_av1_tritium'
-        ? config.video.segmentation?.enabled
-          ? `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? vbrTag : `CRF ${config.video.tritium.crf}`} · ${config.video.segmentation.workers}w)`
-          : `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? vbrTag : `CRF ${config.video.tritium.crf}`})`
+        ? tritiumUsesChunks
+          ? `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? tritiumTargetTag : `CRF ${config.video.tritium.crf}`} · ${config.video.segmentation.workers}w)`
+          : `SVT-AV1-Tritium (P${config.video.tritium.preset} ${isTargetSize ? tritiumTargetTag : `CRF ${config.video.tritium.crf}`})`
         : isTargetSize
           ? `${config.video.codec} (${vbrTag})`
           : config.video.codec;
@@ -1449,6 +1473,9 @@ export class EncoderEngine {
         segments: keptSegments,
         completedChunks: [],
         encodedVideoPath: null,
+        calibratedGlobalCrf: null,
+        calibrationMode: null,
+        chunkComplexityWeights: null,
         lastError: null,
         updatedAt: new Date().toISOString(),
       };
@@ -1888,7 +1915,11 @@ while ($true) { Start-Sleep -Seconds 30 }
     encodedDurationSec: number,
     totalDurationSec: number,
     nonVideo: { audioBytes: number; subtitleBytes: number; overheadRatio: number },
-    options?: { completedChunks?: number; includeNonVideoInBytes?: boolean }
+    options?: {
+      completedChunks?: number;
+      includeNonVideoInBytes?: boolean;
+      weightedFraction?: number;
+    }
   ): void {
     if (encodedBytes <= 0 || encodedDurationSec <= 0.5 || totalDurationSec <= 0) return;
 
@@ -1906,7 +1937,14 @@ while ($true) { Start-Sleep -Seconds 30 }
       );
     } else {
       avgVideoBitrateKbps = Math.round((encodedBytes * 8) / (encodedDurationSec * 1000));
-      const projectedVideoBytes = (encodedBytes / encodedDurationSec) * totalDurationSec;
+      const useWeighted =
+        typeof options?.weightedFraction === 'number' &&
+        Number.isFinite(options.weightedFraction) &&
+        options.weightedFraction > 0.01 &&
+        options.weightedFraction <= 1.001;
+      const projectedVideoBytes = useWeighted
+        ? encodedBytes / options!.weightedFraction!
+        : (encodedBytes / encodedDurationSec) * totalDurationSec;
       projectedTotalBytes = Math.round(
         (projectedVideoBytes + nonVideo.audioBytes + nonVideo.subtitleBytes) *
           (1 + nonVideo.overheadRatio)
@@ -2927,6 +2965,519 @@ while ($true) { Start-Sleep -Seconds 30 }
     return outJsonPath;
   }
 
+  /**
+   * Calibrates an optimal global CRF (--rc 0) for SVT-AV1-Tritium to hit targetVideoKbps
+   * with uniform movie-wide visual quality (no per-chunk VBR pumping/starvation).
+   * Supports:
+   *  - 'fast_sample': 4–8 evenly distributed timeline windows × 2–3 log-linear secant CRF probes
+   *  - 'full_scan': parallel fast complexity pass across all segments + real-preset ratio solve
+   */
+  private async calibrateGlobalCrfForTritium(params: {
+    job: QueueJob;
+    cfg: EncoderConfig;
+    ffmpegBin: string;
+    svtBin: string;
+    vfChain: string[];
+    asciiTempDir: string;
+    targetVideoKbps: number;
+    totalVideoDurationSec: number;
+    effectiveFps: number;
+    fpsMultiplier: number;
+    outputPixels: number;
+    workerCount: number;
+    segments: SegmentPlanItem[];
+    calibrationMode: CalibrationAnalysisMode;
+    progressRange: [number, number];
+  }): Promise<{ globalCrf: number; chunkComplexityWeights: number[] | null }> {
+    const {
+      job,
+      cfg,
+      ffmpegBin,
+      svtBin,
+      vfChain,
+      asciiTempDir,
+      targetVideoKbps,
+      totalVideoDurationSec,
+      effectiveFps,
+      fpsMultiplier,
+      outputPixels,
+      workerCount,
+      segments,
+      calibrationMode,
+      progressRange,
+    } = params;
+
+    const [minPct, maxPct] = progressRange;
+    const calDir = path.join(asciiTempDir, 'calibration');
+    await safeRemovePath(calDir, 2);
+    fs.mkdirSync(calDir, { recursive: true });
+
+    const clampCrf = (v: number) => Math.min(58, Math.max(8, Math.round(v)));
+    const userPreset = cfg.video.tritium.preset;
+    // Run probes at the user's real preset for zero preset bias; only bump ultra-slow P0–P2 slightly for speed
+    const probePreset = userPreset <= 2 ? Math.min(4, userPreset + 2) : userPreset;
+    const probePresetRateFactor = userPreset <= 2 ? 0.96 : 1.0;
+
+    // Initial CRF estimate from target bits-per-pixel-per-frame
+    const bpp = (targetVideoKbps * 1000) / Math.max(1, outputPixels * effectiveFps);
+    const initialCrf = clampCrf(32 - 6 * Math.log2(Math.max(0.004, bpp) / 0.04));
+    const probeWorkers = Math.max(1, Math.min(workerCount, 4));
+    const memBudget = computeTritiumMemoryBudget(probeWorkers, outputPixels, [
+      '--preset',
+      String(probePreset),
+    ]);
+
+    const encodeWindowToSize = async (
+      windowId: number,
+      seekSec: number,
+      windowFrames: number,
+      crf: number,
+      preset: number,
+      outName: string,
+      segPlan?: SegmentPlanItem
+    ): Promise<number> => {
+      const outPath = path.join(calDir, outName);
+      await safeRemovePath(outPath, 2);
+
+      const ffArgs: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-threads',
+        String(memBudget.ffmpegDecodeThreads),
+      ];
+      if (segPlan && segPlan.startFrame > 0) {
+        if (segPlan.seekOffsetSec > 0) {
+          ffArgs.push('-ss', segPlan.seekOffsetSec.toFixed(3));
+        }
+        ffArgs.push('-copyts');
+      } else if (seekSec > 0.25) {
+        ffArgs.push('-ss', seekSec.toFixed(3));
+      }
+
+      ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
+
+      const clipVf: string[] = [];
+      if (segPlan && segPlan.startFrame > 0) {
+        clipVf.push(`select='gte(t,${segPlan.midpointPts.toFixed(6)})'`, 'setpts=PTS-STARTPTS');
+      }
+      clipVf.push(...vfChain);
+      if (clipVf.length > 0) {
+        ffArgs.push('-vf', clipVf.join(','));
+      }
+      ffArgs.push(
+        '-fps_mode',
+        'passthrough',
+        '-frames:v',
+        String(windowFrames),
+        '-pix_fmt',
+        'yuv420p10le',
+        '-strict',
+        '-1',
+        '-f',
+        'yuv4mpegpipe',
+        '-'
+      );
+
+      let svtParams = buildTritiumParamsArgs(cfg, {
+        includePlaceholderPaths: false,
+        crfOverride: crf,
+        presetOverride: preset,
+        forceCrfMode: true,
+      });
+      if (memBudget.svtLp !== null) {
+        svtParams = setOrReplaceCliFlag(svtParams, '--lp', String(memBudget.svtLp));
+      }
+      if (memBudget.svtLookaheadCap !== null) {
+        svtParams = setOrReplaceCliFlag(
+          svtParams,
+          '--lookahead',
+          String(memBudget.svtLookaheadCap)
+        );
+      }
+      const svtArgs = ['-i', 'stdin', ...svtParams, '--progress', '2', '-b', outPath];
+
+      await this.runTritiumChunkPipe(
+        job,
+        ffmpegBin,
+        ffArgs,
+        svtBin,
+        svtArgs,
+        windowId,
+        windowFrames,
+        () => {
+          // probe-level progress is reported cleanly per completed window
+        }
+      );
+
+      if (job.status !== 'running') {
+        await safeRemovePath(outPath, 2);
+        return 0;
+      }
+      const bytes = fs.existsSync(outPath) ? fs.statSync(outPath).size : 0;
+      await safeRemovePath(outPath, 2);
+      return bytes;
+    };
+
+    try {
+      // ============================================================
+      // MODE B: FULL-FILE FAST COMPLEXITY SCAN + REAL-PRESET SOLVE
+      // ============================================================
+      if (calibrationMode === 'full_scan' && segments.length >= 2) {
+        const scanPreset = Math.min(10, Math.max(8, userPreset + 4));
+        this.appendLog(
+          'info',
+          'Calibration',
+          `Starting Full-File Fast Complexity Scan across ${segments.length} segments (Preset ${scanPreset}, CRF ${initialCrf}, ${probeWorkers}w) → target ~${targetVideoKbps} kb/s...`
+        );
+
+        const chunkFastBytes = new Array<number>(segments.length).fill(0);
+        const queue = [...segments];
+        let scannedCount = 0;
+
+        const scanSplitEndPct = minPct + (maxPct - minPct) * 0.72;
+        const updateScanUi = () => {
+          const frac = scannedCount / Math.max(1, segments.length);
+          job.progress = Math.max(
+            job.progress,
+            Math.round((minPct + frac * (scanSplitEndPct - minPct)) * 10) / 10
+          );
+          job.overallStage = `Global CRF · Full Scan (${scannedCount}/${segments.length})`;
+          job.currentStage = `Full Scan · ${scannedCount}/${segments.length} seg (P${scanPreset} CRF ${initialCrf})`;
+          job.activeTasks = [
+            {
+              id: 'cal-fullscan',
+              kind: 'prepare',
+              label: `Full-File Scan (${scannedCount}/${segments.length} seg)`,
+              progress: Math.round(frac * 1000) / 10,
+              detail: `P${scanPreset} CRF ${initialCrf}`,
+            },
+          ];
+          this.broadcastQueue();
+        };
+        updateScanUi();
+
+        const runScanWorker = async () => {
+          while (job.status === 'running') {
+            const seg = queue.shift();
+            if (!seg) break;
+            const segFrames = Math.max(24, seg.frameCount * fpsMultiplier);
+            const bytes = await encodeWindowToSize(
+              seg.index,
+              0,
+              segFrames,
+              initialCrf,
+              scanPreset,
+              `scan_${String(seg.index).padStart(4, '0')}.ivf`,
+              seg
+            );
+            if (job.status !== 'running') break;
+            chunkFastBytes[seg.index] = Math.max(512, bytes);
+            scannedCount++;
+            updateScanUi();
+          }
+        };
+
+        await Promise.all(Array.from({ length: probeWorkers }, () => runScanWorker()));
+        if (job.status !== 'running') {
+          return { globalCrf: initialCrf, chunkComplexityWeights: null };
+        }
+
+        const totalFastBytes = chunkFastBytes.reduce((acc, b) => acc + b, 0);
+        const totalFastKbps = (totalFastBytes * 8) / (Math.max(1, totalVideoDurationSec) * 1000);
+        const rawWeights = segments.map((seg, idx) => {
+          const segDur = Math.max(0.5, (seg.frameCount * fpsMultiplier) / effectiveFps);
+          return chunkFastBytes[idx] / segDur;
+        });
+        const avgBytesPerSec =
+          totalFastBytes / Math.max(1, totalVideoDurationSec);
+        const chunkComplexityWeights = rawWeights.map((bps) =>
+          Math.max(0.15, Math.min(6.0, bps / Math.max(1, avgBytesPerSec)))
+        );
+
+        // Pick 3 representative segments at 25th, 50th, 75th complexity percentiles
+        const ranked = segments
+          .map((seg, idx) => ({ seg, idx, weight: chunkComplexityWeights[idx] }))
+          .sort((a, b) => a.weight - b.weight);
+        const pickIndices = Array.from(
+          new Set([
+            ranked[Math.floor(ranked.length * 0.25)]?.idx ?? 0,
+            ranked[Math.floor(ranked.length * 0.5)]?.idx ?? 0,
+            ranked[Math.floor(ranked.length * 0.75)]?.idx ?? ranked.length - 1,
+          ])
+        );
+
+        const repWindows = pickIndices.map((segIdx) => {
+          const seg = segments[segIdx];
+          const maxRepFrames = Math.round(effectiveFps * 8);
+          const frames = Math.min(Math.max(24, seg.frameCount * fpsMultiplier), maxRepFrames);
+          const durSec = frames / effectiveFps;
+          const fastExpectedBytes =
+            chunkFastBytes[segIdx] * (frames / Math.max(1, seg.frameCount * fpsMultiplier));
+          return { seg, frames, durSec, fastExpectedBytes };
+        });
+
+        const totalRepFastBytes = repWindows.reduce((acc, w) => acc + w.fastExpectedBytes, 0);
+        const totalRepDurSec = repWindows.reduce((acc, w) => acc + w.durSec, 0);
+
+        const measureRepKbps = async (probeNum: number, testCrf: number): Promise<number> => {
+          const subPct =
+            scanSplitEndPct + ((probeNum - 1) / 2) * (maxPct - scanSplitEndPct);
+          job.progress = Math.max(job.progress, Math.round(subPct * 10) / 10);
+          job.overallStage = `Global CRF · Calibrating (${probeNum}/2)`;
+          job.currentStage = `Calibrating P${probePreset} CRF ${testCrf} on ${repWindows.length} key scenes...`;
+          job.activeTasks = [
+            {
+              id: 'cal-probe',
+              kind: 'prepare',
+              label: `Calibrating Global CRF (${probeNum}/2)`,
+              progress: Math.round((probeNum / 2) * 80),
+              detail: `CRF ${testCrf}`,
+            },
+          ];
+          this.broadcastQueue();
+
+          let sumBytes = 0;
+          await Promise.all(
+            repWindows.map(async (w, i) => {
+              const b = await encodeWindowToSize(
+                10000 + probeNum * 100 + i,
+                0,
+                w.frames,
+                testCrf,
+                probePreset,
+                `rep_p${probeNum}_${i}.ivf`,
+                w.seg
+              );
+              sumBytes += b;
+            })
+          );
+          if (job.status !== 'running' || sumBytes <= 0) return 0;
+          const repKbps = ((sumBytes * 8) / (Math.max(0.5, totalRepDurSec) * 1000)) * probePresetRateFactor;
+          return repKbps;
+        };
+
+        const repKbps1 = await measureRepKbps(1, initialCrf);
+        if (job.status !== 'running' || repKbps1 <= 0) {
+          return { globalCrf: initialCrf, chunkComplexityWeights };
+        }
+        const repFastKbps = (totalRepFastBytes * 8) / (Math.max(0.5, totalRepDurSec) * 1000);
+        const presetScaleRatio = Math.max(0.4, Math.min(2.2, repKbps1 / Math.max(1, repFastKbps)));
+        const fullMovieKbps1 = totalFastKbps * presetScaleRatio;
+
+        this.appendLog(
+          'info',
+          'Calibration',
+          `Full Scan done: fast pass ${Math.round(totalFastKbps)} kb/s → real P${probePreset} CRF ${initialCrf} projected ${Math.round(fullMovieKbps1)} kb/s (target ${targetVideoKbps} kb/s).`
+        );
+
+        let finalCrf = initialCrf;
+        if (Math.abs(fullMovieKbps1 - targetVideoKbps) / targetVideoKbps > 0.04) {
+          const estDelta = Math.round(Math.log(fullMovieKbps1 / targetVideoKbps) / Math.log(1.115));
+          const crf2 = clampCrf(
+            estDelta === 0
+              ? fullMovieKbps1 > targetVideoKbps
+                ? initialCrf + 1
+                : initialCrf - 1
+              : initialCrf + estDelta
+          );
+          if (crf2 !== initialCrf) {
+            const repKbps2 = await measureRepKbps(2, crf2);
+            if (job.status !== 'running' || repKbps2 <= 0) {
+              return { globalCrf: crf2, chunkComplexityWeights };
+            }
+            const fullMovieKbps2 = fullMovieKbps1 * (repKbps2 / Math.max(1, repKbps1));
+            const slope =
+              (Math.log(Math.max(1, fullMovieKbps2)) - Math.log(Math.max(1, fullMovieKbps1))) /
+              (crf2 - initialCrf);
+            if (Number.isFinite(slope) && slope < -0.02 && slope > -0.4) {
+              finalCrf = clampCrf(
+                crf2 + (Math.log(targetVideoKbps) - Math.log(Math.max(1, fullMovieKbps2))) / slope
+              );
+            } else {
+              finalCrf =
+                Math.abs(fullMovieKbps2 - targetVideoKbps) <
+                Math.abs(fullMovieKbps1 - targetVideoKbps)
+                  ? crf2
+                  : initialCrf;
+            }
+            this.appendLog(
+              'success',
+              'Calibration',
+              `Full-Scan Probe #2 (CRF ${crf2} → ~${Math.round(fullMovieKbps2)} kb/s) converged on Global CRF ${finalCrf} for target ${targetVideoKbps} kb/s.`
+            );
+          }
+        } else {
+          this.appendLog(
+            'success',
+            'Calibration',
+            `Full-Scan converged on Global CRF ${finalCrf} (~${Math.round(fullMovieKbps1)} kb/s vs target ${targetVideoKbps} kb/s).`
+          );
+        }
+
+        job.progress = Math.max(job.progress, maxPct);
+        return { globalCrf: finalCrf, chunkComplexityWeights };
+      }
+
+      // ============================================================
+      // MODE A: FAST SAMPLED TIMELINE ANALYSIS (4–8 WINDOWS × 2–3 PROBES)
+      // ============================================================
+      const windowCount =
+        totalVideoDurationSec < 90
+          ? Math.max(2, Math.min(4, Math.floor(totalVideoDurationSec / 12) || 2))
+          : Math.min(8, Math.max(5, Math.round(totalVideoDurationSec / 650)));
+      const windowDurSec =
+        totalVideoDurationSec < 90
+          ? Math.max(2.5, Math.min(4, totalVideoDurationSec / (windowCount + 1)))
+          : 5;
+      const windowFrames = Math.max(24, Math.round(windowDurSec * effectiveFps));
+
+      const samplePositions: number[] = [];
+      const startFrac = 0.06;
+      const endFrac = 0.92;
+      for (let i = 0; i < windowCount; i++) {
+        const frac =
+          windowCount === 1
+            ? 0.45
+            : startFrac + (i / (windowCount - 1)) * (endFrac - startFrac);
+        const pos = Math.max(0, Math.min(totalVideoDurationSec - windowDurSec - 0.5, totalVideoDurationSec * frac));
+        samplePositions.push(pos);
+      }
+
+      const totalSampleSec = (samplePositions.length * windowFrames) / effectiveFps;
+      this.appendLog(
+        'info',
+        'Calibration',
+        `Starting Fast Sampled Global CRF analysis (${samplePositions.length} × ${windowDurSec.toFixed(0)}s scenes across timeline, P${probePreset}, ${probeWorkers}w) → target ~${targetVideoKbps} kb/s...`
+      );
+
+      const runFastProbe = async (probeIdx: number, totalProbesEst: number, testCrf: number): Promise<number> => {
+        let doneWin = 0;
+        let sumBytes = 0;
+        const winQueue = samplePositions.map((pos, idx) => ({ pos, idx }));
+
+        const updateProbeUi = () => {
+          const probeFrac = (probeIdx - 1 + doneWin / Math.max(1, samplePositions.length)) / totalProbesEst;
+          const pct = Math.min(
+            maxPct,
+            Math.round((minPct + probeFrac * (maxPct - minPct)) * 10) / 10
+          );
+          job.progress = Math.max(job.progress, pct);
+          job.overallStage = `Global CRF · Probe ${probeIdx}/${totalProbesEst}`;
+          job.currentStage = `Calibrating Global CRF · Probe ${probeIdx}/${totalProbesEst} (CRF ${testCrf} · ${doneWin}/${samplePositions.length})`;
+          job.activeTasks = [
+            {
+              id: 'cal-fast',
+              kind: 'prepare',
+              label: `Calibrating Global CRF (${probeIdx}/${totalProbesEst})`,
+              progress: Math.round((doneWin / Math.max(1, samplePositions.length)) * 1000) / 10,
+              detail: `CRF ${testCrf}`,
+            },
+          ];
+          this.broadcastQueue();
+        };
+        updateProbeUi();
+
+        const runWorker = async () => {
+          while (job.status === 'running') {
+            const item = winQueue.shift();
+            if (!item) break;
+            const bytes = await encodeWindowToSize(
+              20000 + probeIdx * 100 + item.idx,
+              item.pos,
+              windowFrames,
+              testCrf,
+              probePreset,
+              `sample_p${probeIdx}_${item.idx}.ivf`
+            );
+            if (job.status !== 'running') break;
+            sumBytes += bytes;
+            doneWin++;
+            updateProbeUi();
+          }
+        };
+
+        await Promise.all(Array.from({ length: probeWorkers }, () => runWorker()));
+        if (job.status !== 'running' || sumBytes <= 0) return 0;
+        return ((sumBytes * 8) / (Math.max(1, totalSampleSec) * 1000)) * probePresetRateFactor;
+      };
+
+      const history: Array<{ crf: number; kbps: number }> = [];
+
+      // Probe 1
+      const kbps1 = await runFastProbe(1, 3, initialCrf);
+      if (job.status !== 'running' || kbps1 <= 0) {
+        return { globalCrf: initialCrf, chunkComplexityWeights: null };
+      }
+      history.push({ crf: initialCrf, kbps: kbps1 });
+      this.appendLog(
+        'info',
+        'Calibration',
+        `Probe 1/3: CRF ${initialCrf} → ${Math.round(kbps1)} kb/s (target ${targetVideoKbps} kb/s).`
+      );
+
+      let chosenCrf = initialCrf;
+      if (Math.abs(kbps1 - targetVideoKbps) / targetVideoKbps <= 0.04) {
+        chosenCrf = initialCrf;
+      } else {
+        // Probe 2 using SVT-AV1 log-linear bitrate slope (~11.5% per CRF step)
+        const rawDelta = Math.round(Math.log(kbps1 / targetVideoKbps) / Math.log(1.115));
+        const crf2 = clampCrf(
+          rawDelta === 0 ? (kbps1 > targetVideoKbps ? initialCrf + 1 : initialCrf - 1) : initialCrf + rawDelta
+        );
+        if (crf2 !== initialCrf) {
+          const kbps2 = await runFastProbe(2, 3, crf2);
+          if (job.status !== 'running' || kbps2 <= 0) {
+            return { globalCrf: crf2, chunkComplexityWeights: null };
+          }
+          history.push({ crf: crf2, kbps: kbps2 });
+          this.appendLog(
+            'info',
+            'Calibration',
+            `Probe 2/3: CRF ${crf2} → ${Math.round(kbps2)} kb/s (target ${targetVideoKbps} kb/s).`
+          );
+
+          const slope =
+            (Math.log(Math.max(1, kbps2)) - Math.log(Math.max(1, kbps1))) / (crf2 - initialCrf);
+          const crf3 =
+            Number.isFinite(slope) && slope < -0.02 && slope > -0.45
+              ? clampCrf(crf2 + (Math.log(targetVideoKbps) - Math.log(Math.max(1, kbps2))) / slope)
+              : crf2;
+
+          if (
+            Math.abs(kbps2 - targetVideoKbps) / targetVideoKbps > 0.045 &&
+            !history.some((h) => h.crf === crf3)
+          ) {
+            const kbps3 = await runFastProbe(3, 3, crf3);
+            if (job.status === 'running' && kbps3 > 0) {
+              history.push({ crf: crf3, kbps: kbps3 });
+              this.appendLog(
+                'info',
+                'Calibration',
+                `Probe 3/3: CRF ${crf3} → ${Math.round(kbps3)} kb/s (target ${targetVideoKbps} kb/s).`
+              );
+            }
+          }
+
+          // Pick the closest CRF across all probes (or interpolated best integer between bracketing probes)
+          history.sort((a, b) => Math.abs(Math.log(a.kbps / targetVideoKbps)) - Math.abs(Math.log(b.kbps / targetVideoKbps)));
+          chosenCrf = history[0].crf;
+        }
+      }
+
+      const bestMatch = history.find((h) => h.crf === chosenCrf);
+      this.appendLog(
+        'success',
+        'Calibration',
+        `Calibrated Global CRF ${chosenCrf}${bestMatch ? ` (~${Math.round(bestMatch.kbps)} kb/s vs target ${targetVideoKbps} kb/s)` : ''}.`
+      );
+      job.progress = Math.max(job.progress, maxPct);
+      return { globalCrf: chosenCrf, chunkComplexityWeights: null };
+    } finally {
+      await safeRemovePath(calDir, 2);
+    }
+  }
+
   private runTritiumChunkPipe(
     job: QueueJob,
     ffmpegBin: string,
@@ -3628,12 +4179,27 @@ while ($true) { Start-Sleep -Seconds 30 }
           autoResume: true,
         };
 
+        const tritiumStrategy =
+          rateControlMode === 'target_size' ? getTritiumTargetStrategy(cfg) : null;
+        const tritiumCalMode = getCalibrationAnalysisMode(cfg);
+        const isTritiumGlobalCrf = tritiumStrategy === 'global_crf' && Boolean(targetVideoKbps);
+        const isTritiumFull2PassVbr =
+          tritiumStrategy === 'full_2pass_vbr' && Boolean(targetVideoKbps);
+
         if (fs.existsSync(svtBin)) {
           const fps = cfg.probe?.fps || 24;
           const fpsMultiplier = cfg.filters.deinterlace === 'yadif_bob' ? 2 : 1;
           let segmentedCompleted = false;
 
-          if (segCfg.enabled && fs.existsSync(ffprobeBin)) {
+          if (isTritiumFull2PassVbr && segCfg.enabled) {
+            this.appendLog(
+              'info',
+              'Encoder',
+              'Full-File 2-Pass VBR selected — bypassing chunk segmentation so SVT-AV1-Tritium analyzes the entire video in one continuous 2-pass stream.'
+            );
+          }
+
+          if (segCfg.enabled && !isTritiumFull2PassVbr && fs.existsSync(ffprobeBin)) {
             const chunksDir = path.join(asciiTempDir, 'chunks');
             fs.mkdirSync(chunksDir, { recursive: true });
 
@@ -3771,22 +4337,110 @@ while ($true) { Start-Sleep -Seconds 30 }
                 );
               }
 
+              const nonVideoOverhead = getNonVideoOverhead();
+              const effectiveFps = Math.max(1, fps * fpsMultiplier);
+              const totalVideoDurationSec =
+                cfg.probe?.durationSec && cfg.probe.durationSec > 0
+                  ? cfg.probe.durationSec
+                  : totalOutputFrames / effectiveFps;
+
+              // Global CRF Calibration for SVT-AV1-Tritium Target Size mode (reused cleanly from checkpoint on resume)
+              let calibratedGlobalCrf: number | null =
+                isTritiumGlobalCrf &&
+                segCfg.autoResume &&
+                typeof checkpoint.calibratedGlobalCrf === 'number' &&
+                checkpoint.calibratedGlobalCrf > 0
+                  ? checkpoint.calibratedGlobalCrf
+                  : null;
+              let chunkComplexityWeights: number[] | null =
+                isTritiumGlobalCrf &&
+                segCfg.autoResume &&
+                Array.isArray(checkpoint.chunkComplexityWeights) &&
+                checkpoint.chunkComplexityWeights.length === segments.length
+                  ? checkpoint.chunkComplexityWeights
+                  : null;
+              let effectiveTargetVideoBytes = 0;
+
+              let chunkProgressStart = videoProgressStart;
+              if (isTritiumGlobalCrf && targetBudget) {
+                effectiveTargetVideoBytes = Math.max(
+                  1024 * 1024,
+                  Math.round(targetBudget.targetBytes * (1 - nonVideoOverhead.overheadRatio)) -
+                    nonVideoOverhead.audioBytes -
+                    nonVideoOverhead.subtitleBytes
+                );
+                const actualTargetVideoKbps = Math.max(
+                  100,
+                  Math.round(
+                    (effectiveTargetVideoBytes * 8) / (Math.max(1, totalVideoDurationSec) * 1000)
+                  )
+                );
+
+                if (calibratedGlobalCrf !== null) {
+                  this.appendLog(
+                    'info',
+                    'Recovery',
+                    `Reusing calibrated Global CRF ${calibratedGlobalCrf}${chunkComplexityWeights ? ' + full-file complexity weights' : ''} from checkpoint.`
+                  );
+                } else {
+                  const calEndPct = Math.min(
+                    videoProgressStart + (tritiumCalMode === 'full_scan' ? 14 : 6),
+                    35
+                  );
+                  const calResult = await this.calibrateGlobalCrfForTritium({
+                    job,
+                    cfg,
+                    ffmpegBin,
+                    svtBin,
+                    vfChain,
+                    asciiTempDir,
+                    targetVideoKbps: actualTargetVideoKbps,
+                    totalVideoDurationSec,
+                    effectiveFps,
+                    fpsMultiplier,
+                    outputPixels,
+                    workerCount,
+                    segments,
+                    calibrationMode: tritiumCalMode,
+                    progressRange: [videoProgressStart, calEndPct],
+                  });
+                  if (job.status !== 'running') return;
+                  calibratedGlobalCrf = calResult.globalCrf;
+                  chunkComplexityWeights = calResult.chunkComplexityWeights;
+                  checkpoint.calibratedGlobalCrf = calibratedGlobalCrf;
+                  checkpoint.calibrationMode = tritiumCalMode;
+                  checkpoint.chunkComplexityWeights = chunkComplexityWeights;
+                  writeCheckpoint();
+                  chunkProgressStart = calEndPct;
+                }
+              }
+
+              let activeGlobalCrf: number | null = calibratedGlobalCrf;
+              let lastDriftNudgeFrac = 0;
+              const totalComplexityWeightSum = chunkComplexityWeights
+                ? segments.reduce(
+                    (acc, seg, idx) => acc + seg.frameCount * (chunkComplexityWeights![idx] ?? 1),
+                    0
+                  )
+                : 0;
+
               job.chunksTotal = segments.length;
               job.chunksDone = completedSet.size;
               if (completedSet.size > 0) {
                 const initialFrac = completedFrames / Math.max(1, totalOutputFrames);
                 const initialPct = Math.min(
                   94.9,
-                  Math.round((videoProgressStart + initialFrac * (95 - videoProgressStart)) * 10) / 10
+                  Math.round((chunkProgressStart + initialFrac * (95 - chunkProgressStart)) * 10) / 10
                 );
                 job.progress = Math.max(job.progress, initialPct);
                 this.appendLog(
                   'info',
                   'Recovery',
-                  `Skipping ${completedSet.size}/${segments.length} completed segment(s); encoding remaining ${pendingSegments.length} with ${workerCount} worker(s).`
+                  `Skipping ${completedSet.size}/${segments.length} completed segment(s); encoding remaining ${pendingSegments.length} with ${workerCount} worker(s)${activeGlobalCrf ? ` (Global CRF ${activeGlobalCrf})` : ''}.`
                 );
               } else {
                 const dynFlags = [
+                  activeGlobalCrf ? `Global CRF ${activeGlobalCrf}` : null,
                   extractedRpuPath && fs.existsSync(doviBin) ? 'DV RPU per-chunk' : null,
                   masterHdr10pObj ? 'HDR10+ per-chunk' : null,
                 ]
@@ -3798,8 +4452,9 @@ while ($true) { Start-Sleep -Seconds 30 }
                   `Starting ${segments.length} segment(s) with ${workerCount} parallel SVT-AV1-Tritium worker(s)${dynFlags ? ` (${dynFlags})` : ''}.`
                 );
               }
-              job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
-              job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${workerCount}w`;
+              const stageCrfTag = activeGlobalCrf ? ` · Global CRF ${activeGlobalCrf}` : '';
+              job.overallStage = `SVT-AV1-Tritium${stageCrfTag} (${completedSet.size}/${segments.length} seg)`;
+              job.currentStage = `Tritium${stageCrfTag} · ${completedSet.size}/${segments.length} seg · ${workerCount}w`;
               this.broadcastQueue();
 
               // Stage 2: Bounded parallel worker pool with automatic OOM recovery retry
@@ -3822,12 +4477,6 @@ while ($true) { Start-Sleep -Seconds 30 }
               let lastBroadcastMs = 0;
               let poolError: Error | null = null;
               let activeWorkersRunning = 0;
-              const nonVideoOverhead = getNonVideoOverhead();
-              const effectiveFps = Math.max(1, fps * fpsMultiplier);
-              const totalVideoDurationSec =
-                cfg.probe?.durationSec && cfg.probe.durationSec > 0
-                  ? cfg.probe.durationSec
-                  : totalOutputFrames / effectiveFps;
 
               const updateAggregateProgress = (force = false) => {
                 const now = Date.now();
@@ -3887,7 +4536,7 @@ while ($true) { Start-Sleep -Seconds 30 }
                   totalOutputFrames > 0
                     ? Math.min(
                         94.9,
-                        Math.round((videoProgressStart + videoFrac * (95 - videoProgressStart)) * 10) /
+                        Math.round((chunkProgressStart + videoFrac * (95 - chunkProgressStart)) * 10) /
                           10
                       )
                     : job.progress;
@@ -3906,6 +4555,25 @@ while ($true) { Start-Sleep -Seconds 30 }
                 const sizeSampleBytes = completedChunkBytes + inFlightBytes;
                 const sizeSampleDurationSec =
                   (completedFrames + inFlightOutputFrames) / effectiveFps;
+                let weightedFraction: number | undefined;
+                if (chunkComplexityWeights && totalComplexityWeightSum > 0) {
+                  let doneWeight = 0;
+                  for (const idx of completedSet) {
+                    const segItem = segments[idx];
+                    if (segItem) {
+                      doneWeight += segItem.frameCount * (chunkComplexityWeights[idx] ?? 1);
+                    }
+                  }
+                  for (const [segIdx, st] of activeProgress.entries()) {
+                    const segItem = segments[segIdx];
+                    if (segItem && st.framesDone > 0 && st.expectedFrames > 0) {
+                      const inFrac = Math.min(1, st.framesDone / st.expectedFrames);
+                      doneWeight +=
+                        segItem.frameCount * inFrac * (chunkComplexityWeights[segIdx] ?? 1);
+                    }
+                  }
+                  weightedFraction = doneWeight / totalComplexityWeightSum;
+                }
                 if (sizeSampleBytes > 0 && sizeSampleDurationSec > 0) {
                   this.updateJobSizeEstimate(
                     job,
@@ -3913,12 +4581,13 @@ while ($true) { Start-Sleep -Seconds 30 }
                     sizeSampleDurationSec,
                     totalVideoDurationSec,
                     nonVideoOverhead,
-                    { completedChunks: completedSet.size }
+                    { completedChunks: completedSet.size, weightedFraction }
                   );
                 }
 
-                job.overallStage = `SVT-AV1-Tritium (${completedSet.size}/${segments.length} seg)`;
-                job.currentStage = `Tritium · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || activeWorkersCap}w`;
+                const curCrfTag = activeGlobalCrf ? ` · Global CRF ${activeGlobalCrf}` : '';
+                job.overallStage = `SVT-AV1-Tritium${curCrfTag} (${completedSet.size}/${segments.length} seg)`;
+                job.currentStage = `Tritium${curCrfTag} · ${completedSet.size}/${segments.length} seg · ${activeProgress.size || activeWorkersCap}w`;
                 job.activeTasks = activeTasksList;
                 this.broadcastQueue();
               };
@@ -3962,7 +4631,10 @@ while ($true) { Start-Sleep -Seconds 30 }
                     const chunkRpuOut = path.join(chunksDir, `chunk_${padIdx}_rpu.bin`);
                     const chunkHdr10pOut = path.join(chunksDir, `chunk_${padIdx}_hdr10p.json`);
                     const expectedChunkFrames = seg.frameCount * fpsMultiplier;
-                    const chunkPasses: 1 | 2 = isTwoPassVbr && targetVideoKbps ? 2 : 1;
+                    const chunkPasses: 1 | 2 =
+                      !isTritiumGlobalCrf && !isTritiumFull2PassVbr && isTwoPassVbr && targetVideoKbps
+                        ? 2
+                        : 1;
 
                     await safeRemovePath(chunkTmp, 2);
                     await safeRemovePath(chunkStat, 2);
@@ -4178,12 +4850,15 @@ while ($true) { Start-Sleep -Seconds 30 }
                           }
                         );
                       } else {
+                        const chunkCrf = activeGlobalCrf;
                         const svtParams = applyMemFlags(
                           buildTritiumParamsArgs(cfg, {
                             rpuPath: chunkRpuPath,
                             hdr10pPath: chunkHdr10pPath,
                             includePlaceholderPaths: false,
-                            targetBitrateKbps: targetVideoKbps,
+                            targetBitrateKbps: chunkCrf !== null ? null : targetVideoKbps,
+                            crfOverride: chunkCrf,
+                            forceCrfMode: chunkCrf !== null,
                           })
                         );
 
@@ -4246,14 +4921,63 @@ while ($true) { Start-Sleep -Seconds 30 }
                       completedFrames += expectedChunkFrames;
                       completedChunkBytes += finalChunkSize;
                       checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+
+                      // Quality-first gentle drift guard (±5% target tolerance): keep global CRF locked unless drift > ±6% after >=20% progress
+                      if (
+                        isTritiumGlobalCrf &&
+                        calibratedGlobalCrf !== null &&
+                        activeGlobalCrf !== null &&
+                        effectiveTargetVideoBytes > 0 &&
+                        completedSet.size >= Math.max(4, Math.ceil(segments.length * 0.2))
+                      ) {
+                        const completedFrac = completedFrames / Math.max(1, totalOutputFrames);
+                        if (completedFrac - lastDriftNudgeFrac >= 0.15) {
+                          let expectedFrac = completedFrac;
+                          if (chunkComplexityWeights && totalComplexityWeightSum > 0) {
+                            let doneWeight = 0;
+                            for (const idx of completedSet) {
+                              const sItem = segments[idx];
+                              if (sItem) {
+                                doneWeight += sItem.frameCount * (chunkComplexityWeights[idx] ?? 1);
+                              }
+                            }
+                            expectedFrac = doneWeight / totalComplexityWeightSum;
+                          }
+                          const expectedBytesSoFar = effectiveTargetVideoBytes * expectedFrac;
+                          if (expectedBytesSoFar > 0) {
+                            const driftRatio = completedChunkBytes / expectedBytesSoFar;
+                            if (driftRatio > 1.06 && activeGlobalCrf < Math.min(58, calibratedGlobalCrf + 2)) {
+                              activeGlobalCrf += 1;
+                              lastDriftNudgeFrac = completedFrac;
+                              this.appendLog(
+                                'info',
+                                'Calibration',
+                                `Gentle drift guard (${Math.round(driftRatio * 100)}% of pace): nudging Global CRF to ${activeGlobalCrf} (max ±2 from ${calibratedGlobalCrf}).`
+                              );
+                            } else if (
+                              driftRatio < 0.94 &&
+                              activeGlobalCrf > Math.max(8, calibratedGlobalCrf - 2)
+                            ) {
+                              activeGlobalCrf -= 1;
+                              lastDriftNudgeFrac = completedFrac;
+                              this.appendLog(
+                                'info',
+                                'Calibration',
+                                `Gentle drift guard (${Math.round(driftRatio * 100)}% of pace): nudging Global CRF to ${activeGlobalCrf} (max ±2 from ${calibratedGlobalCrf}).`
+                              );
+                            }
+                          }
+                        }
+                      }
+
                       writeCheckpoint();
                       this.saveSessionToDisk(false);
                       const overallDonePct = Math.min(
                         94.9,
                         Math.round(
-                          (videoProgressStart +
+                          (chunkProgressStart +
                             (completedFrames / Math.max(1, totalOutputFrames)) *
-                              (95 - videoProgressStart)) *
+                              (95 - chunkProgressStart)) *
                             10
                         ) / 10
                       );
@@ -4386,14 +5110,68 @@ while ($true) { Start-Sleep -Seconds 30 }
               ? singlePlannedDims.outputWidth * singlePlannedDims.outputHeight
               : (cfg.probe?.width || 1920) * (cfg.probe?.height || 1080);
 
+            const effectiveSingleFps = Math.max(1, fps * fpsMultiplier);
+            const totalDurationSec = cfg.probe?.durationSec ?? 0;
+            const totalFrames = Math.round(totalDurationSec * effectiveSingleFps);
+            const nonVideoOverhead = getNonVideoOverhead();
+
+            let singleGlobalCrf: number | null = null;
+            let singleStartPct = videoProgressStart;
+            if (isTritiumGlobalCrf && targetBudget) {
+              if (
+                segCfg.autoResume &&
+                typeof checkpoint.calibratedGlobalCrf === 'number' &&
+                checkpoint.calibratedGlobalCrf > 0
+              ) {
+                singleGlobalCrf = checkpoint.calibratedGlobalCrf;
+              } else {
+                const actualSingleVideoBytes = Math.max(
+                  1024 * 1024,
+                  Math.round(targetBudget.targetBytes * (1 - nonVideoOverhead.overheadRatio)) -
+                    nonVideoOverhead.audioBytes -
+                    nonVideoOverhead.subtitleBytes
+                );
+                const actualSingleKbps = Math.max(
+                  100,
+                  Math.round((actualSingleVideoBytes * 8) / (Math.max(1, totalDurationSec) * 1000))
+                );
+                const calEnd = Math.min(videoProgressStart + 6, 30);
+                const calRes = await this.calibrateGlobalCrfForTritium({
+                  job,
+                  cfg,
+                  ffmpegBin,
+                  svtBin,
+                  vfChain,
+                  asciiTempDir,
+                  targetVideoKbps: actualSingleKbps,
+                  totalVideoDurationSec: totalDurationSec,
+                  effectiveFps: effectiveSingleFps,
+                  fpsMultiplier,
+                  outputPixels: singlePixels,
+                  workerCount: Math.max(1, segCfg.workers || 2),
+                  segments: [],
+                  calibrationMode: 'fast_sample',
+                  progressRange: [videoProgressStart, calEnd],
+                });
+                if (job.status !== 'running') return;
+                singleGlobalCrf = calRes.globalCrf;
+                checkpoint.calibratedGlobalCrf = singleGlobalCrf;
+                checkpoint.calibrationMode = 'fast_sample';
+                writeCheckpoint();
+                singleStartPct = calEnd;
+              }
+            }
+
             const buildSingleSvtArgs = (pass: 1 | 2 | null, outTarget: string): string[] => {
               let params = buildTritiumParamsArgs(cfg, {
                 rpuPath: extractedRpuPath,
                 hdr10pPath: extractedHdr10pPath,
                 includePlaceholderPaths: false,
-                targetBitrateKbps: targetVideoKbps,
+                targetBitrateKbps: singleGlobalCrf !== null ? null : targetVideoKbps,
                 pass,
                 statsPath: pass ? svtStatPath : null,
+                crfOverride: singleGlobalCrf,
+                forceCrfMode: singleGlobalCrf !== null,
               });
               const budget = computeTritiumMemoryBudget(1, singlePixels, params);
               if (budget.svtLp !== null) {
@@ -4408,11 +5186,6 @@ while ($true) { Start-Sleep -Seconds 30 }
               }
               return ['-i', 'stdin', ...params, '--progress', '2', '-b', outTarget];
             };
-
-            const effectiveSingleFps = Math.max(1, fps * fpsMultiplier);
-            const totalDurationSec = cfg.probe?.durationSec ?? 0;
-            const totalFrames = Math.round(totalDurationSec * effectiveSingleFps);
-            const nonVideoOverhead = getNonVideoOverhead();
 
             const handleSingleSizePoll = (encodedFrames: number) => {
               try {
@@ -4431,9 +5204,9 @@ while ($true) { Start-Sleep -Seconds 30 }
             };
 
             try {
-              if (isTwoPassVbr && targetVideoKbps) {
+              if (isTritiumFull2PassVbr && targetVideoKbps) {
                 const midPct =
-                  Math.round((videoProgressStart + (95 - videoProgressStart) * 0.4) * 10) / 10;
+                  Math.round((singleStartPct + (95 - singleStartPct) * 0.4) * 10) / 10;
                 await this.runTritiumPipedEncode(
                   job,
                   ffmpegBin,
@@ -4442,8 +5215,8 @@ while ($true) { Start-Sleep -Seconds 30 }
                   buildSingleSvtArgs(1, nullSink),
                   totalFrames,
                   effectiveSingleFps,
-                  [videoProgressStart, midPct],
-                  { stagePrefix: 'SVT-AV1-Tritium (Pass 1/2)' }
+                  [singleStartPct, midPct],
+                  { stagePrefix: 'SVT-AV1-Tritium (Full Pass 1/2)' }
                 );
                 if (job.status !== 'running') {
                   await safeRemovePath(videoIvfTmp, 2);
@@ -4459,7 +5232,7 @@ while ($true) { Start-Sleep -Seconds 30 }
                   effectiveSingleFps,
                   [midPct, 95],
                   {
-                    stagePrefix: 'SVT-AV1-Tritium (Pass 2/2)',
+                    stagePrefix: 'SVT-AV1-Tritium (Full Pass 2/2)',
                     onFrameProgress: handleSingleSizePoll,
                   }
                 );
@@ -4472,8 +5245,14 @@ while ($true) { Start-Sleep -Seconds 30 }
                   buildSingleSvtArgs(null, videoIvfTmp),
                   totalFrames,
                   effectiveSingleFps,
-                  [videoProgressStart, 95],
-                  { onFrameProgress: handleSingleSizePoll }
+                  [singleStartPct, 95],
+                  {
+                    stagePrefix:
+                      singleGlobalCrf !== null
+                        ? `SVT-AV1-Tritium (Global CRF ${singleGlobalCrf})`
+                        : 'SVT-AV1-Tritium',
+                    onFrameProgress: handleSingleSizePoll,
+                  }
                 );
               }
             } finally {

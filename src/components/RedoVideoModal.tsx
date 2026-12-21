@@ -2,18 +2,22 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Film, Play, SlidersHorizontal, X } from 'lucide-react';
 import type { TranslationDictionary } from '../data/i18n.ts';
 import type {
+  CalibrationAnalysisMode,
   EncoderConfig,
   QueueJob,
   RateControlMode,
   TargetSizeUnit,
+  TritiumTargetStrategy,
   VideoConfig,
 } from '../types/encoder.ts';
 import {
   codecSupportsTargetSize,
   computeTargetBitrateBudget,
   formatFileSize,
+  getCalibrationAnalysisMode,
   getEffectiveRateControlMode,
   getTargetSizeConfig,
+  getTritiumTargetStrategy,
   getVideoPasses,
 } from '../utils/encoderMath.ts';
 
@@ -56,6 +60,8 @@ export const RedoVideoModal: React.FC<RedoVideoModalProps> = ({
   const rateControlMode: RateControlMode = getEffectiveRateControlMode(previewConfig);
   const targetCfg = getTargetSizeConfig(previewConfig);
   const passes = getVideoPasses(previewConfig);
+  const tritiumStrategy: TritiumTargetStrategy = getTritiumTargetStrategy(previewConfig);
+  const calibrationMode: CalibrationAnalysisMode = getCalibrationAnalysisMode(previewConfig);
   const budget =
     rateControlMode === 'target_size' ? computeTargetBitrateBudget(previewConfig) : null;
   const sourceBytes = job.config.probe?.fileSizeBytes ?? 0;
@@ -128,6 +134,21 @@ export const RedoVideoModal: React.FC<RedoVideoModalProps> = ({
       ...prev,
       rateControlMode: 'target_size',
       targetSize: { ...getTargetSizeConfig({ ...job.config, video: prev }), ...patch },
+    }));
+  };
+
+  const setTritiumStrategy = (nextStrategy: TritiumTargetStrategy) => {
+    setDraftVideo((prev) => ({
+      ...prev,
+      rateControlMode: 'target_size',
+      targetSize: {
+        ...getTargetSizeConfig({ ...job.config, video: prev }),
+        tritiumStrategy: nextStrategy,
+      },
+      tritium: {
+        ...prev.tritium,
+        passes: nextStrategy === 'full_2pass_vbr' ? 2 : 1,
+      },
     }));
   };
 
@@ -407,18 +428,63 @@ export const RedoVideoModal: React.FC<RedoVideoModalProps> = ({
                   </div>
                 )}
 
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[#9AA3B2]">{t.passesLabel}</label>
-                  <select
-                    value={passes}
-                    onChange={(e) => setPasses(Number(e.target.value) === 2 ? 2 : 1)}
-                    className="bg-[#171B23] border border-[#323947] rounded px-2.5 py-1.5 text-xs text-[#E8ECF2] outline-none focus:border-[#7AB7FF]"
-                  >
-                    <option value={1}>1-Pass VBR</option>
-                    <option value={2}>2-Pass VBR</option>
-                  </select>
-                </div>
+                {draftVideo.codec === 'svt_av1_tritium' ? (
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[11px] text-[#9AA3B2]">{t.targetStrategyLabel}</label>
+                    <select
+                      value={tritiumStrategy}
+                      onChange={(e) =>
+                        setTritiumStrategy(e.target.value as TritiumTargetStrategy)
+                      }
+                      className="bg-[#171B23] border border-[#323947] rounded px-2.5 py-1.5 text-xs text-[#E8ECF2] outline-none focus:border-[#7AB7FF]"
+                    >
+                      <option value="global_crf">{t.strategyGlobalCrf}</option>
+                      <option value="full_2pass_vbr">{t.strategyFull2PassVbr}</option>
+                      <option value="vbr_1pass">{t.strategyVbr1Pass}</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[11px] text-[#9AA3B2]">{t.passesLabel}</label>
+                    <select
+                      value={passes}
+                      onChange={(e) => setPasses(Number(e.target.value) === 2 ? 2 : 1)}
+                      className="bg-[#171B23] border border-[#323947] rounded px-2.5 py-1.5 text-xs text-[#E8ECF2] outline-none focus:border-[#7AB7FF]"
+                    >
+                      <option value={1}>1-Pass VBR</option>
+                      <option value={2}>2-Pass VBR</option>
+                    </select>
+                  </div>
+                )}
               </div>
+
+              {draftVideo.codec === 'svt_av1_tritium' && tritiumStrategy === 'global_crf' && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] text-[#9AA3B2]">{t.calibrationModeLabel}</label>
+                    <select
+                      value={calibrationMode}
+                      onChange={(e) =>
+                        setTargetPatch({
+                          calibrationMode: e.target.value as CalibrationAnalysisMode,
+                        })
+                      }
+                      className="bg-[#171B23] border border-[#323947] rounded px-2.5 py-1 text-xs text-[#E8ECF2] outline-none focus:border-[#7AB7FF]"
+                    >
+                      <option value="fast_sample">{t.calibrationFastSample}</option>
+                      <option value="full_scan">{t.calibrationFullScan}</option>
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-[#9EB5D6] leading-snug">{t.globalCrfHint}</p>
+                </div>
+              )}
+
+              {draftVideo.codec === 'svt_av1_tritium' && tritiumStrategy === 'full_2pass_vbr' && (
+                <div className="rounded border border-[#52401B] bg-[#231D12] px-2.5 py-1.5 flex items-start gap-2 text-[11px] text-[#F5C16C] leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F59E0B]" />
+                  <span>{t.full2PassNoChunksNotice}</span>
+                </div>
+              )}
 
               {/* Quick size presets */}
               <div className="flex flex-wrap items-center gap-1.5">
