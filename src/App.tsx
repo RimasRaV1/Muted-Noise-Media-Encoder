@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw, Server, Upload } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, RefreshCw, Server, Upload } from 'lucide-react';
 import { BatchPresetMenu } from './components/BatchPresetMenu.tsx';
 import { BottomControlBar } from './components/BottomControlBar.tsx';
 import { CloseConfirmModal } from './components/CloseConfirmModal.tsx';
 import { LanguagePicker } from './components/LanguagePicker.tsx';
 import { PreviewFiltersPanel } from './components/PreviewFiltersPanel.tsx';
 import { RedoVideoModal } from './components/RedoVideoModal.tsx';
+import { UpdateModal } from './components/UpdateModal.tsx';
 import { AudioTab } from './components/tabs/AudioTab.tsx';
 import { FilesTab } from './components/tabs/FilesTab.tsx';
 import { HdrTab } from './components/tabs/HdrTab.tsx';
@@ -28,12 +29,16 @@ import {
 } from './data/presets.ts';
 import {
   addLocalQueueJob,
+  applyAppUpdate,
   browseLocalFile,
   checkBackendHealth,
+  checkForAppUpdates,
   clearLocalAllQueue,
   clearLocalCompletedQueue,
   clearLocalLogs,
+  downloadAppUpdate,
   fetchLocalTools,
+  fetchUpdateStatus,
   installLocalTool,
   locateLocalFile,
   moveLocalQueueJob,
@@ -46,6 +51,7 @@ import {
   retryLocalFailedQueue,
   retryLocalQueueJob,
   runAutocropRequest,
+  setAppUpdatePolicy,
   startLocalQueue,
   stopLocalQueue,
   toggleLocalQueueJob,
@@ -55,6 +61,7 @@ import {
 } from './services/apiClient.ts';
 import type {
   ActiveTab,
+  AppUpdateState,
   AudioTrackConfig,
   BatchPresetFile,
   ContainerFormat,
@@ -68,6 +75,7 @@ import type {
   QueueJob,
   ToolId,
   ToolInfo,
+  UpdatePolicy,
   VideoConfig,
 } from './types/encoder.ts';
 import {
@@ -123,6 +131,11 @@ export default function App() {
   const [toolsChecking, setToolsChecking] = useState(false);
   const [showStartupPrompt, setShowStartupPrompt] = useState(false);
   const [installingBatch, setInstallingBatch] = useState(false);
+
+  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateActionNotice, setUpdateActionNotice] = useState<string | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>(() => [
     makeLog(
@@ -321,12 +334,18 @@ export default function App() {
           isPaused?: boolean;
           oversizedAction?: OversizedAction;
           logs?: LogEntry[];
+          updateState?: AppUpdateState;
         };
         if (data.queue) setQueue(data.queue);
         if (typeof data.isRunning === 'boolean') setIsRunning(data.isRunning);
         if (typeof data.isPaused === 'boolean') setIsPaused(data.isPaused);
         if (data.oversizedAction) setOversizedAction(data.oversizedAction);
         if (data.logs && data.logs.length > 0) setLogs(data.logs);
+        if (data.updateState) setUpdateState(data.updateState);
+      });
+      es.addEventListener('update_state', (evt) => {
+        const nextUpdate = JSON.parse((evt as MessageEvent).data) as AppUpdateState;
+        setUpdateState(nextUpdate);
       });
       es.addEventListener('queue', (evt) => {
         const data = JSON.parse((evt as MessageEvent).data) as {
@@ -373,11 +392,79 @@ export default function App() {
     void fetchLocalTools().then((list) => {
       if (list.length > 0) setTools(list);
     });
+    void fetchUpdateStatus().then((st) => {
+      if (st) setUpdateState(st);
+    });
 
     return () => {
       es?.close();
     };
   }, [backendAvailable]);
+
+  const handleCheckForAppUpdates = useCallback(async () => {
+    setUpdateBusy(true);
+    setUpdateActionNotice(null);
+    try {
+      const next = await checkForAppUpdates();
+      setUpdateState(next);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog('error', 'Updater', msg);
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, [appendLog]);
+
+  const handleChangeUpdatePolicy = useCallback(
+    async (policy: UpdatePolicy) => {
+      try {
+        const next = await setAppUpdatePolicy(policy);
+        setUpdateState(next);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendLog('error', 'Updater', msg);
+      }
+    },
+    [appendLog]
+  );
+
+  const handleDownloadAppUpdate = useCallback(async () => {
+    setUpdateBusy(true);
+    setUpdateActionNotice(null);
+    try {
+      const next = await downloadAppUpdate();
+      setUpdateState(next);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog('error', 'Updater', msg);
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, [appendLog]);
+
+  const handleApplyAppUpdate = useCallback(async () => {
+    setUpdateBusy(true);
+    setUpdateActionNotice(null);
+    try {
+      const result = await applyAppUpdate();
+      if (result.update) setUpdateState(result.update);
+      if (result.action === 'restarting') {
+        setUpdateActionNotice(t.updateRestartingNotice);
+        if (isDesktopApp) {
+          window.setTimeout(() => {
+            void tauriShutdownAndExit();
+          }, 350);
+        }
+      } else {
+        setUpdateActionNotice(t.updateInstallerOpenedNotice);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog('error', 'Updater', msg);
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, [appendLog, isDesktopApp, t.updateInstallerOpenedNotice, t.updateRestartingNotice]);
 
   // 60-second cancellable post-queue power countdown timer
   useEffect(() => {
@@ -1260,13 +1347,29 @@ export default function App() {
       {/* Top Underline Tab Bar matching user's Flet screenshot */}
       <header className="bg-[#15181E] border-b border-[#242934] px-4 flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-6 min-w-0 overflow-x-auto">
-          <div className="flex items-baseline gap-2 whitespace-nowrap shrink-0 py-3">
+          <div className="flex items-center gap-2 whitespace-nowrap shrink-0 py-3">
             <span className="text-sm font-bold tracking-tight text-[#E8ECF2]">
               {t.appTitle}
             </span>
             <span className="text-[11px] font-mono text-[#7C869B]">
-              v2026-12.3
+              {updateState?.currentDisplayVersion || 'v2026-12.3'}
             </span>
+            {(updateState?.updateAvailable || updateState?.status === 'staged') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUpdateActionNotice(null);
+                  setUpdateModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-[#1B314E] text-[#7AB7FF] border border-[#355A8C] hover:bg-[#233E63] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title={t.updateAvailableTitle}
+              >
+                <ArrowUpCircle className="w-3 h-3 shrink-0" />
+                {updateState.status === 'staged'
+                  ? t.updateReadyBtn
+                  : `${t.updateHeaderBtn} ${updateState.latest?.displayVersion || ''}`.trim()}
+              </button>
+            )}
           </div>
 
           <nav className="flex items-center gap-1" aria-label="Primary sections">
@@ -1421,6 +1524,8 @@ export default function App() {
               checking={toolsChecking}
               showStartupPrompt={showStartupPrompt}
               installingBatch={installingBatch}
+              updateState={updateState}
+              updateBusy={updateBusy}
               t={t}
               onRefreshTools={() => {
                 void handleRefreshTools();
@@ -1437,6 +1542,16 @@ export default function App() {
               onContinueToFiles={() => {
                 setShowStartupPrompt(false);
                 setActiveTab('files');
+              }}
+              onCheckAppUpdates={() => {
+                void handleCheckForAppUpdates();
+              }}
+              onChangeUpdatePolicy={(policy) => {
+                void handleChangeUpdatePolicy(policy);
+              }}
+              onOpenUpdateModal={() => {
+                setUpdateActionNotice(null);
+                setUpdateModalOpen(true);
               }}
             />
           )}
@@ -1539,6 +1654,29 @@ export default function App() {
           void tauriMinimizeToTaskbar();
         }}
         onCancel={() => setShowCloseModal(false)}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        lang={lang}
+        updateState={updateState}
+        isEncoding={isRunning}
+        busy={updateBusy}
+        actionNotice={updateActionNotice}
+        t={t}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckNow={() => {
+          void handleCheckForAppUpdates();
+        }}
+        onPolicyChange={(policy) => {
+          void handleChangeUpdatePolicy(policy);
+        }}
+        onDownload={() => {
+          void handleDownloadAppUpdate();
+        }}
+        onApply={() => {
+          void handleApplyAppUpdate();
+        }}
       />
 
       {/* Full-Window Drag-and-Drop Overlay */}

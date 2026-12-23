@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { FolderOpen, Search } from 'lucide-react';
+import { FolderOpen } from 'lucide-react';
+import { SmartPathField } from '../SmartPathField.tsx';
 import type {
   ContainerFormat,
   EncoderConfig,
@@ -131,8 +132,8 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       .join(' · ');
   }, [config.probe, t.noFileSelected]);
 
-  const submitLocalPath = () => {
-    const cleaned = localPathInput.trim().replace(/^["']+|["']+$/g, '').trim();
+  const submitLocalPath = (nextPath: string) => {
+    const cleaned = nextPath.trim().replace(/^["']+|["']+$/g, '').trim();
     if (cleaned) {
       setLocalPathInput(cleaned);
       onProbeLocalPath(cleaned);
@@ -141,31 +142,20 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Row 1: Input path + Analyze + Browse */}
+      {/* Row 1: Full-width Input path (auto-analyzes on Browse / Drop / Paste / Enter) + Browse */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex-1 min-w-[260px] flex items-center gap-2 text-sm">
+        <div className="flex-1 min-w-[200px] flex items-center gap-2 text-sm">
           <span className="text-[#9AA3B2] shrink-0">{t.inputLabel}:</span>
-          <div className="flex-1 flex items-center gap-2 max-w-3xl">
-            <input
-              type="text"
-              value={localPathInput}
-              onChange={(e) => setLocalPathInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') submitLocalPath();
-              }}
-              placeholder={t.localFilePathPlaceholder}
-              className="flex-1 bg-[#171A20] border border-[#323845] focus:border-[#7AB7FF] rounded-md px-3 py-1.5 text-sm font-mono text-[#E8ECF2] outline-none"
-            />
-            <button
-              type="button"
-              disabled={probing || !localPathInput.trim()}
-              onClick={submitLocalPath}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#1D2738] text-[#7AB7FF] border border-[#2C3E5A] hover:bg-[#243248] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Search className="w-3.5 h-3.5" />
-              {t.analyzePath}
-            </button>
-          </div>
+          <SmartPathField
+            value={localPathInput}
+            onChange={setLocalPathInput}
+            onCommit={submitLocalPath}
+            autoCommitOnPaste
+            loading={probing}
+            placeholder={t.localFilePathPlaceholder}
+            variant="box"
+            ariaLabel={t.inputLabel}
+          />
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
@@ -187,16 +177,16 @@ export const FilesTab: React.FC<FilesTabProps> = ({
         </div>
       )}
 
-      {/* Row 2: Output path + Outlined Container Dropdown (exact screenshot layout) */}
+      {/* Row 2: Full-width Output path + Outlined Container Dropdown */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex-1 min-w-[260px] flex items-center gap-2 text-sm">
+        <div className="flex-1 min-w-[200px] flex items-center gap-2 text-sm">
           <span className="text-[#9AA3B2] shrink-0">{t.outputLabel}:</span>
-          <input
-            type="text"
+          <SmartPathField
             value={config.outputPath}
-            onChange={(e) => onOutputPathChange(e.target.value)}
+            onChange={onOutputPathChange}
             placeholder={t.noFileSelected}
-            className="flex-1 bg-transparent border-b border-transparent hover:border-[#2C313C] focus:border-[#7AB7FF] py-0.5 font-mono text-[13px] text-[#E8ECF2] outline-none truncate"
+            variant="inline"
+            ariaLabel={t.outputLabel}
           />
         </div>
 

@@ -465,6 +465,10 @@ export class EncoderEngine {
   private queueLoopPromise: Promise<void> | null = null;
   private broadcast: EventBroadcast;
   private lastSessionSaveMs = 0;
+  private previewFrameCache = new Map<string, { buffer: Buffer; size: number }>();
+  private previewFrameCacheBytes = 0;
+  private static readonly MAX_PREVIEW_CACHE_BYTES = 64 * 1024 * 1024;
+  private static readonly MAX_PREVIEW_CACHE_ENTRIES = 12;
 
   constructor(broadcast: EventBroadcast) {
     this.broadcast = broadcast;
@@ -1068,10 +1072,52 @@ export class EncoderEngine {
     };
   }
 
+  private getCachedPreviewFrame(key: string): Buffer | null {
+    const hit = this.previewFrameCache.get(key);
+    if (!hit) return null;
+    // Refresh LRU recency
+    this.previewFrameCache.delete(key);
+    this.previewFrameCache.set(key, hit);
+    return hit.buffer;
+  }
+
+  private setCachedPreviewFrame(key: string, buffer: Buffer): void {
+    const size = buffer.byteLength;
+    if (size <= 0 || size > EncoderEngine.MAX_PREVIEW_CACHE_BYTES) return;
+
+    const existing = this.previewFrameCache.get(key);
+    if (existing) {
+      this.previewFrameCacheBytes -= existing.size;
+      this.previewFrameCache.delete(key);
+    }
+
+    this.previewFrameCache.set(key, { buffer, size });
+    this.previewFrameCacheBytes += size;
+
+    while (
+      this.previewFrameCache.size > EncoderEngine.MAX_PREVIEW_CACHE_ENTRIES ||
+      this.previewFrameCacheBytes > EncoderEngine.MAX_PREVIEW_CACHE_BYTES
+    ) {
+      const oldestKey = this.previewFrameCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.previewFrameCache.get(oldestKey);
+      if (oldest) {
+        this.previewFrameCacheBytes -= oldest.size;
+      }
+      this.previewFrameCache.delete(oldestKey);
+    }
+  }
+
   public async extractPreviewFrame(
     filePath: string,
     timeSec: number,
-    deinterlace: DeinterlaceMode
+    options: {
+      deinterlace: DeinterlaceMode;
+      hdrMode?: 'none' | 'pq' | 'hlg' | 'dovi5';
+      toneMapAlgorithm?: 'hable' | 'mobius' | 'reinhard';
+      targetPeakNits?: number;
+      signal?: AbortSignal;
+    }
   ): Promise<Buffer> {
     this.assertReadableMediaFile(filePath);
     const ffmpegBin = getToolBinaryPath('ffmpeg');
@@ -1079,28 +1125,137 @@ export class EncoderEngine {
       throw new Error('ffmpeg binary missing in ./tools/');
     }
 
-    const args = ['-ss', String(Math.max(0, timeSec)), '-i', filePath, '-map', '0:v:0', '-an', '-sn', '-dn'];
-    const vfParts: string[] = [];
-    if (deinterlace === 'yadif_normal') vfParts.push('yadif=mode=0');
-    else if (deinterlace === 'yadif_bob') vfParts.push('yadif=mode=1');
-    else if (deinterlace === 'bwdif') vfParts.push('bwdif=mode=0');
-    else if (deinterlace === 'w3fdif') vfParts.push('w3fdif=filter=complex:deint=all');
+    const safeTime = Math.max(0, Math.round(timeSec));
+    const deinterlace = options.deinterlace || 'none';
+    const hdrMode = options.hdrMode || 'none';
+    const toneMapAlgorithm = options.toneMapAlgorithm || 'hable';
+    const targetPeakNits = Math.max(50, Math.min(400, Math.round(options.targetPeakNits || 100)));
 
-    vfParts.push('scale=1280:720:force_original_aspect_ratio=decrease');
-    args.push('-vf', vfParts.join(','), '-frames:v', '1', '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1');
+    let fileStamp = '0';
+    try {
+      const st = fs.statSync(filePath);
+      fileStamp = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    } catch {
+      // ignore stat fallback
+    }
 
-    return new Promise((resolve, reject) => {
-      const child = spawn(ffmpegBin, args, { shell: false, windowsHide: true });
-      const chunks: Buffer[] = [];
-      let err = '';
-      child.stdout.on('data', (d) => chunks.push(d));
-      child.stderr.on('data', (d) => (err += d.toString()));
-      child.on('error', reject);
-      child.on('close', (code) => {
-        if (code === 0 && chunks.length > 0) resolve(Buffer.concat(chunks));
-        else reject(new Error(`Frame extraction failed (${code}): ${err.slice(-300)}`));
+    const cacheKey = `${filePath}|${fileStamp}|${safeTime}|${deinterlace}|${hdrMode}|${toneMapAlgorithm}|${targetPeakNits}`;
+    const cached = this.getCachedPreviewFrame(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const deintFilters: string[] = [];
+    if (deinterlace === 'yadif_normal') deintFilters.push('yadif=mode=0');
+    else if (deinterlace === 'yadif_bob') deintFilters.push('yadif=mode=1');
+    else if (deinterlace === 'bwdif') deintFilters.push('bwdif=mode=0');
+    else if (deinterlace === 'w3fdif') deintFilters.push('w3fdif=filter=complex:deint=all');
+
+    const runFfmpegPng = (vfChain: string[]): Promise<Buffer> =>
+      new Promise((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(new Error('Preview frame request aborted'));
+          return;
+        }
+
+        const args = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          String(safeTime),
+          '-i',
+          filePath,
+          '-map',
+          '0:v:0',
+          '-an',
+          '-sn',
+          '-dn',
+          '-vf',
+          vfChain.join(','),
+          '-frames:v',
+          '1',
+          '-compression_level',
+          '1',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'png',
+          'pipe:1',
+        ];
+
+        const child = spawn(ffmpegBin, args, { shell: false, windowsHide: true });
+        const chunks: Buffer[] = [];
+        let err = '';
+        let aborted = false;
+
+        const onAbort = () => {
+          aborted = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        };
+
+        if (options.signal) {
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        child.stdout.on('data', (d: Buffer) => chunks.push(d));
+        child.stderr.on('data', (d: Buffer) => {
+          err += d.toString();
+        });
+        child.on('error', (spawnErr) => {
+          if (options.signal) options.signal.removeEventListener('abort', onAbort);
+          reject(spawnErr);
+        });
+        child.on('close', (code) => {
+          if (options.signal) options.signal.removeEventListener('abort', onAbort);
+          if (aborted) {
+            reject(new Error('Preview frame request aborted'));
+          } else if (code === 0 && chunks.length > 0) {
+            resolve(Buffer.concat(chunks));
+          } else {
+            reject(new Error(`Frame extraction failed (${code}): ${err.slice(-300)}`));
+          }
+        });
       });
-    });
+
+    // Build primary full-resolution lossless PNG filtergraph with HDR -> sRGB tone-mapping when needed
+    const primaryVf = [...deintFilters];
+    if (hdrMode === 'dovi5') {
+      primaryVf.push(
+        `libplacebo=tonemapping=${toneMapAlgorithm}:peak_detect=true:apply_dolbyvision=true:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1:range=pc:format=rgb24`
+      );
+    } else if (hdrMode === 'pq' || hdrMode === 'hlg') {
+      const trc = hdrMode === 'hlg' ? 'arib-std-b67' : 'smpte2084';
+      primaryVf.push(
+        `setparams=color_primaries=bt2020:color_trc=${trc}:colorspace=bt2020nc`,
+        `zscale=t=linear:npl=${targetPeakNits}`,
+        'format=gbrpf32le',
+        'zscale=p=bt709',
+        `tonemap=tonemap=${toneMapAlgorithm}:desat=0`,
+        'zscale=t=iec61966-2-1',
+        'format=rgb24'
+      );
+    } else {
+      primaryVf.push('format=rgb24');
+    }
+
+    let pngBuffer: Buffer;
+    try {
+      pngBuffer = await runFfmpegPng(primaryVf);
+    } catch (primaryErr) {
+      if (options.signal?.aborted || hdrMode === 'none') {
+        throw primaryErr;
+      }
+      // Graceful fallback if zscale/libplacebo is unavailable on a minimal FFmpeg build: still return full-res lossless PNG
+      pngBuffer = await runFfmpegPng([...deintFilters, 'format=rgb24']);
+    }
+
+    this.setCachedPreviewFrame(cacheKey, pngBuffer);
+    return pngBuffer;
   }
 
   public async detectAutocrop(

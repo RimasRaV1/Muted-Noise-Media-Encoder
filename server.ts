@@ -7,6 +7,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EncoderEngine } from './server/encoderEngine.ts';
+import { AppUpdateManager } from './server/updateManager.ts';
 import {
   countInstalledToolsFast,
   ensurePortableDirs,
@@ -26,6 +27,7 @@ import type {
   OversizedAction,
   PostQueueAction,
   ToolId,
+  UpdatePolicy,
   VideoConfig,
 } from './src/types/encoder.ts';
 
@@ -55,6 +57,11 @@ function broadcastSse(event: string, payload: unknown): void {
 }
 
 const engine = new EncoderEngine(broadcastSse);
+const updateManager = new AppUpdateManager(
+  broadcastSse,
+  (level, source, message) => engine.appendLog(level, source, message),
+  () => engine.isRunning
+);
 
 function normalizeInputPath(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -480,6 +487,7 @@ app.get('/api/events', (req: Request, res: Response) => {
       isPaused: engine.isPaused,
       oversizedAction: engine.oversizedAction,
       logs: engine.logs.slice(-150),
+      updateState: updateManager.getState(),
     })}\n\n`
   );
 
@@ -544,20 +552,47 @@ app.post('/api/read-preset-file', (req: Request, res: Response) => {
   }
 });
 
-// Live frame extraction with optional real FFmpeg deinterlace filter
+// Live full-resolution lossless PNG frame extraction with optional FFmpeg deinterlace & HDR -> SDR tone-mapping
 app.get('/api/frame', async (req: Request, res: Response) => {
+  const abortController = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', handleClose);
+
   try {
     const filePath = normalizeInputPath(req.query.filePath);
     const timeSec = Number(req.query.time || 0);
     const deinterlace = (
       typeof req.query.deinterlace === 'string' ? req.query.deinterlace : 'none'
     ) as DeinterlaceMode;
-    const jpeg = await engine.extractPreviewFrame(filePath, timeSec, deinterlace);
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(jpeg);
+    const rawHdr = typeof req.query.hdr === 'string' ? req.query.hdr : 'none';
+    const hdrMode =
+      rawHdr === 'pq' || rawHdr === 'hlg' || rawHdr === 'dovi5' ? rawHdr : 'none';
+    const rawToneMap = typeof req.query.tonemap === 'string' ? req.query.tonemap : 'hable';
+    const toneMapAlgorithm =
+      rawToneMap === 'mobius' || rawToneMap === 'reinhard' ? rawToneMap : 'hable';
+    const targetPeakNits = Number(req.query.npl || 100);
+
+    const png = await engine.extractPreviewFrame(filePath, timeSec, {
+      deinterlace,
+      hdrMode,
+      toneMapAlgorithm,
+      targetPeakNits: Number.isFinite(targetPeakNits) ? targetPeakNits : 100,
+      signal: abortController.signal,
+    });
+
+    if (res.writableEnded || abortController.signal.aborted) return;
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(png);
   } catch (err) {
+    if (res.writableEnded || abortController.signal.aborted) return;
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    res.off('close', handleClose);
   }
 });
 
@@ -754,6 +789,48 @@ app.post('/api/tools/install', async (req: Request, res: Response) => {
     const msg = err instanceof Error ? err.message : String(err);
     engine.appendLog('error', 'Tools', `[${toolId}] ${msg}`);
     res.status(400).json({ error: msg });
+  }
+});
+
+// Application Auto-Updater (Zero GitHub API rate limits via static latest.json + SHA-256 verification)
+app.get('/api/update/status', (_req: Request, res: Response) => {
+  res.json({ update: updateManager.getState() });
+});
+
+app.post('/api/update/check', async (_req: Request, res: Response) => {
+  const update = await updateManager.checkForUpdates({ silent: false });
+  res.json({ update });
+});
+
+app.post('/api/update/policy', (req: Request, res: Response) => {
+  try {
+    const policy = req.body?.policy as UpdatePolicy;
+    const update = updateManager.setPolicy(policy);
+    res.json({ update });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/update/download', async (_req: Request, res: Response) => {
+  try {
+    const update = await updateManager.downloadUpdate();
+    res.json({ update });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(400).json({ error: msg, update: updateManager.getState() });
+  }
+});
+
+app.post('/api/update/apply', async (_req: Request, res: Response) => {
+  try {
+    const result = await updateManager.applyStagedUpdate();
+    res.json({ ok: true, ...result, update: updateManager.getState() });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const statusCode = /encoding job is actively running/i.test(msg) ? 409 : 400;
+    res.status(statusCode).json({ ok: false, error: msg, update: updateManager.getState() });
   }
 });
 

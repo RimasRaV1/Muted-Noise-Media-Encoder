@@ -148,14 +148,220 @@ fn resolve_workspace_dir(exe_dir: &PathBuf) -> PathBuf {
     fallback
 }
 
-fn spawn_backend_sidecar(port: u16) -> Option<Child> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+fn try_apply_pending_update(exe_path: &PathBuf, exe_dir: &PathBuf, workspace_dir: &PathBuf) -> bool {
+    let updates_dir = workspace_dir.join("updates");
+    let staged_dir = updates_dir.join("staged");
+    let pending_path = updates_dir.join("pending-update.json");
+    if !pending_path.exists() {
+        return false;
+    }
 
-    let workspace_dir = resolve_workspace_dir(&exe_dir);
-    let (node_bin, server_script, dist_dir) = resolve_runtime_paths(&exe_dir);
+    let raw = match std::fs::read_to_string(&pending_path) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(_) => {
+            let _ = std::fs::remove_file(&pending_path);
+            return false;
+        }
+    };
+
+    let target_version = parsed.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let platform_key = parsed.get("platformKey").and_then(|v| v.as_str()).unwrap_or("");
+    let staged_file_str = parsed
+        .get("stagedFilePath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    // Skip if already running target version
+    if target_version.is_empty() || target_version == env!("CARGO_PKG_VERSION") {
+        let _ = std::fs::remove_file(&pending_path);
+        return false;
+    }
+
+    // Enforce strict path confinement inside <workspace_dir>/updates/staged/
+    let staged_canon = match std::fs::canonicalize(staged_file_str) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&pending_path);
+            return false;
+        }
+    };
+    let staged_dir_canon = match std::fs::canonicalize(&staged_dir) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&pending_path);
+            return false;
+        }
+    };
+    if !staged_canon.starts_with(&staged_dir_canon) || !staged_canon.is_file() {
+        let _ = std::fs::remove_file(&pending_path);
+        return false;
+    }
+
+    // Remove pending marker before spawning installer so a failed attempt cannot cause a startup loop
+    let _ = std::fs::remove_file(&pending_path);
+    let current_pid = std::process::id().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        if platform_key == "windows-setup" {
+            let ps_script = r#"
+$waitPid = 0
+[int]::TryParse($env:MN_WAIT_PID, [ref]$waitPid) | Out-Null
+if ($waitPid -gt 0) {
+  for ($i = 0; $i -lt 80; $i++) {
+    if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+if (Test-Path -LiteralPath $env:MN_UPDATER_EXE) {
+  $p = Start-Process -FilePath $env:MN_UPDATER_EXE -ArgumentList '/S' -PassThru -Wait
+  if ($p.ExitCode -eq 0 -and $env:MN_APP_EXE -and (Test-Path -LiteralPath $env:MN_APP_EXE)) {
+    Start-Process -FilePath $env:MN_APP_EXE
+  }
+}
+"#;
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_script,
+            ])
+            .env("MN_UPDATER_EXE", &staged_canon)
+            .env("MN_APP_EXE", exe_path)
+            .env("MN_WAIT_PID", &current_pid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+            return cmd.spawn().is_ok();
+        }
+
+        if platform_key == "windows-portable" {
+            let ps_script = r#"
+$waitPid = 0
+[int]::TryParse($env:MN_WAIT_PID, [ref]$waitPid) | Out-Null
+if ($waitPid -gt 0) {
+  for ($i = 0; $i -lt 80; $i++) {
+    if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+$zipPath = $env:MN_ZIP_PATH
+$installDir = $env:MN_INSTALL_DIR
+$appExe = $env:MN_APP_EXE
+if ((Test-Path -LiteralPath $zipPath) -and (Test-Path -LiteralPath $installDir)) {
+  $tmpExtract = Join-Path $env:TEMP ("mn_update_" + [guid]::NewGuid().ToString('N'))
+  try {
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $tmpExtract -Force
+    $srcRoot = $tmpExtract
+    $topEntries = Get-ChildItem -LiteralPath $tmpExtract
+    if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer) {
+      $srcRoot = $topEntries[0].FullName
+    }
+    $preserve = @('tools','temp','logs','updates','session.json','portable.txt')
+    foreach ($item in Get-ChildItem -LiteralPath $srcRoot) {
+      if ($preserve -contains $item.Name.ToLowerInvariant()) { continue }
+      $dest = Join-Path $installDir $item.Name
+      if ($item.PSIsContainer) {
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue }
+        Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+      } else {
+        Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
+      }
+    }
+  } finally {
+    if (Test-Path -LiteralPath $tmpExtract) { Remove-Item -LiteralPath $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  if ($appExe -and (Test-Path -LiteralPath $appExe)) {
+    Start-Process -FilePath $appExe
+  }
+}
+"#;
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_script,
+            ])
+            .env("MN_ZIP_PATH", &staged_canon)
+            .env("MN_INSTALL_DIR", exe_dir)
+            .env("MN_APP_EXE", exe_path)
+            .env("MN_WAIT_PID", &current_pid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+            return cmd.spawn().is_ok();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if platform_key == "linux-portable" {
+            let sh_script = r#"
+TAR_PATH="$1"
+INSTALL_DIR="$2"
+APP_EXE="$3"
+WAIT_PID="$4"
+i=0
+while [ "$i" -lt 80 ]; do
+  if ! kill -0 "$WAIT_PID" 2>/dev/null; then break; fi
+  sleep 0.25
+  i=$((i + 1))
+done
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+tar -xzf "$TAR_PATH" -C "$TMP_DIR"
+SRC_DIR="$TMP_DIR"
+SUBCOUNT=$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 | wc -l)
+FIRST_SUB=$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+if [ "$SUBCOUNT" -eq 1 ] && [ -n "$FIRST_SUB" ]; then
+  SRC_DIR="$FIRST_SUB"
+fi
+for ITEM in "$SRC_DIR"/*; do
+  [ -e "$ITEM" ] || continue
+  NAME=$(basename "$ITEM")
+  case "$NAME" in
+    tools|temp|logs|updates|session.json|portable.txt) continue ;;
+  esac
+  rm -rf "$INSTALL_DIR/$NAME"
+  cp -a "$ITEM" "$INSTALL_DIR/$NAME"
+done
+if [ -n "$APP_EXE" ] && [ -x "$APP_EXE" ]; then
+  nohup "$APP_EXE" >/dev/null 2>&1 &
+fi
+"#;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(sh_script)
+                .arg("--")
+                .arg(&staged_canon)
+                .arg(exe_dir)
+                .arg(exe_path)
+                .arg(&current_pid)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            return cmd.spawn().is_ok();
+        }
+    }
+
+    let _ = (exe_path, exe_dir, platform_key, current_pid);
+    false
+}
+
+fn spawn_backend_sidecar(port: u16, exe_path: &PathBuf, exe_dir: &PathBuf, workspace_dir: &PathBuf) -> Option<Child> {
+    let (node_bin, server_script, dist_dir) = resolve_runtime_paths(exe_dir);
     if !server_script.exists() {
         eprintln!("Backend script not found at {:?}", server_script);
         return None;
@@ -163,11 +369,14 @@ fn spawn_backend_sidecar(port: u16) -> Option<Child> {
 
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&server_script)
-        .current_dir(&workspace_dir)
+        .current_dir(workspace_dir)
         .env("PORT", port.to_string())
         .env("NODE_ENV", "production")
         .env("TAURI_APP", "1")
-        .env("APP_WORKSPACE_DIR", &workspace_dir)
+        .env("APP_WORKSPACE_DIR", workspace_dir)
+        .env("APP_INSTALL_DIR", exe_dir)
+        .env("APP_EXE_PATH", exe_path)
+        .env("APP_TAURI_PID", std::process::id().to_string())
         .env("APP_DIST_DIR", &dist_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -255,8 +464,21 @@ fn update_tray_status(app: AppHandle, tooltip: String, _is_encoding: bool) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let exe_path = std::env::current_exe()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let exe_dir = exe_path
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace_dir = resolve_workspace_dir(&exe_dir);
+
+    // If a verified update was staged for next-launch installation (auto_on_restart), apply it cleanly now
+    if try_apply_pending_update(&exe_path, &exe_dir, &workspace_dir) {
+        return;
+    }
+
     let free_port = allocate_free_port();
-    let sidecar_child = spawn_backend_sidecar(free_port);
+    let sidecar_child = spawn_backend_sidecar(free_port, &exe_path, &exe_dir, &workspace_dir);
 
     let app = tauri::Builder::default()
         .manage(SidecarState {

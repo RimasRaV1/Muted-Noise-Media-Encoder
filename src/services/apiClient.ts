@@ -1,4 +1,5 @@
 import type {
+  AppUpdateState,
   CropValues,
   DeinterlaceMode,
   EncoderConfig,
@@ -11,6 +12,7 @@ import type {
   ServerHealth,
   ToolId,
   ToolInfo,
+  UpdatePolicy,
   VideoConfig,
 } from '../types/encoder.ts';
 
@@ -92,16 +94,32 @@ export async function probeLocalFile(
   };
 }
 
+export interface PreviewFrameHdrOptions {
+  hdrMode: 'none' | 'pq' | 'hlg' | 'dovi5';
+  toneMapAlgorithm?: 'hable' | 'mobius' | 'reinhard';
+  targetPeakNits?: number;
+}
+
 export function getLocalFrameUrl(
   filePath: string,
   timeSec: number,
-  deinterlace: DeinterlaceMode
+  deinterlace: DeinterlaceMode,
+  hdrOptions?: PreviewFrameHdrOptions
 ): string {
   const params = new URLSearchParams({
     filePath,
     time: String(Math.max(0, Math.round(timeSec))),
     deinterlace,
   });
+  if (hdrOptions && hdrOptions.hdrMode !== 'none') {
+    params.set('hdr', hdrOptions.hdrMode);
+    if (hdrOptions.toneMapAlgorithm) {
+      params.set('tonemap', hdrOptions.toneMapAlgorithm);
+    }
+    if (hdrOptions.targetPeakNits) {
+      params.set('npl', String(Math.round(hdrOptions.targetPeakNits)));
+    }
+  }
   return `/api/frame?${params.toString()}`;
 }
 
@@ -283,4 +301,69 @@ export async function readLocalPresetFile(
     throw new Error(data.error || 'Failed to read preset file');
   }
   return { fileName: data.fileName || 'preset.json', content: data.content };
+}
+
+export async function fetchUpdateStatus(): Promise<AppUpdateState | null> {
+  try {
+    const resp = await fetch('/api/update/status', { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { update?: AppUpdateState };
+    return data.update ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function checkForAppUpdates(): Promise<AppUpdateState> {
+  const resp = await fetch('/api/update/check', { method: 'POST' });
+  const data = (await resp.json()) as { update?: AppUpdateState; error?: string };
+  if (!resp.ok || !data.update) {
+    throw new Error(data.error || 'Failed to check for updates');
+  }
+  return data.update;
+}
+
+export async function setAppUpdatePolicy(policy: UpdatePolicy): Promise<AppUpdateState> {
+  const resp = await fetch('/api/update/policy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ policy }),
+  });
+  const data = (await resp.json()) as { update?: AppUpdateState; error?: string };
+  if (!resp.ok || !data.update) {
+    throw new Error(data.error || 'Failed to save update policy');
+  }
+  return data.update;
+}
+
+export async function downloadAppUpdate(): Promise<AppUpdateState> {
+  const resp = await fetch('/api/update/download', { method: 'POST' });
+  const data = (await resp.json()) as { update?: AppUpdateState; error?: string };
+  if (!resp.ok || !data.update) {
+    throw new Error(data.error || 'Failed to download update');
+  }
+  return data.update;
+}
+
+export async function applyAppUpdate(): Promise<{
+  action: 'restarting' | 'opened_installer';
+  stagedFilePath: string;
+  update?: AppUpdateState;
+}> {
+  const resp = await fetch('/api/update/apply', { method: 'POST' });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    action?: 'restarting' | 'opened_installer';
+    stagedFilePath?: string;
+    update?: AppUpdateState;
+    error?: string;
+  };
+  if (!resp.ok || !data.action) {
+    throw new Error(data.error || 'Failed to apply update');
+  }
+  return {
+    action: data.action,
+    stagedFilePath: data.stagedFilePath || '',
+    update: data.update,
+  };
 }

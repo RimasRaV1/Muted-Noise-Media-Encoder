@@ -23,8 +23,10 @@ export const WORKSPACE_ROOT = resolvedWorkspaceRoot;
 export const TOOLS_DIR = path.resolve(WORKSPACE_ROOT, 'tools');
 export const TEMP_DIR = path.resolve(WORKSPACE_ROOT, 'temp');
 export const LOGS_DIR = path.resolve(WORKSPACE_ROOT, 'logs');
+export const UPDATES_DIR = path.resolve(WORKSPACE_ROOT, 'updates');
 export const LOG_FILE = path.resolve(LOGS_DIR, 'muted_noise_log.txt');
 export const SESSION_FILE = path.resolve(WORKSPACE_ROOT, 'session.json');
+const VERIFIED_TOOLS_STAMP_FILE = path.resolve(TOOLS_DIR, '.verified-tools.json');
 
 export const IS_WIN = process.platform === 'win32';
 export const IS_MAC = process.platform === 'darwin';
@@ -32,7 +34,6 @@ export const IS_LINUX = process.platform === 'linux';
 export const IS_ARM64 = process.arch === 'arm64';
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
-  'api.github.com',
   'github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
@@ -42,6 +43,13 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'evermeet.cx',
 ]);
 
+interface PinnedToolRelease {
+  pinnedVersion: string;
+  pinnedTag: string;
+  versionMatchToken: string;
+  candidates: () => DownloadAssetCandidate[];
+}
+
 interface ToolSpec {
   id: ToolId;
   name: string;
@@ -50,173 +58,293 @@ interface ToolSpec {
   exeWin: string;
   exePosix: string;
   versionArgs: string[];
-  githubRepo?: string;
-  assetPatternsWin?: RegExp[];
-  assetPatternsMac?: RegExp[];
-  assetPatternsLinux?: RegExp[];
+  pinned: PinnedToolRelease;
   customInstaller?: 'mkvtoolnix';
 }
+
+const FFMPEG_PINNED_RELEASE: PinnedToolRelease = {
+  pinnedVersion: '8.1 (Stable)',
+  pinnedTag: 'ffmpeg-n8.1-stable',
+  versionMatchToken: '8.1',
+  candidates: () => {
+    if (IS_MAC) {
+      return [
+        {
+          name: 'ffmpeg-8.1.zip',
+          url: 'https://evermeet.cx/ffmpeg/ffmpeg-8.1.zip',
+          tag: '8.1',
+        },
+        {
+          name: 'ffmpeg-macos.zip',
+          url: 'https://evermeet.cx/ffmpeg/getrelease/zip',
+          tag: 'stable',
+        },
+      ];
+    }
+    if (IS_WIN) {
+      const primary = IS_ARM64
+        ? 'ffmpeg-n8.1-latest-winarm64-gpl-8.1.zip'
+        : 'ffmpeg-n8.1-latest-win64-gpl-8.1.zip';
+      const fallback = 'ffmpeg-n8.1-latest-win64-gpl-8.1.zip';
+      const names = primary === fallback ? [primary] : [primary, fallback];
+      return names.map((name) => ({
+        name,
+        url: `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${name}`,
+        tag: 'n8.1',
+      }));
+    }
+    const linuxName = IS_ARM64
+      ? 'ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz'
+      : 'ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz';
+    return [
+      {
+        name: linuxName,
+        url: `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${linuxName}`,
+        tag: 'n8.1',
+      },
+    ];
+  },
+};
+
+const FFPROBE_PINNED_RELEASE: PinnedToolRelease = {
+  ...FFMPEG_PINNED_RELEASE,
+  candidates: () => {
+    if (IS_MAC) {
+      return [
+        {
+          name: 'ffprobe-8.1.zip',
+          url: 'https://evermeet.cx/ffmpeg/ffprobe-8.1.zip',
+          tag: '8.1',
+        },
+        {
+          name: 'ffprobe-macos.zip',
+          url: 'https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip',
+          tag: 'stable',
+        },
+      ];
+    }
+    return FFMPEG_PINNED_RELEASE.candidates();
+  },
+};
+
+const SVT_AV1_TRITIUM_TAG = 'pgo-build-2026-12-13-2276c4d';
+const SVT_AV1_TRITIUM_PINNED: PinnedToolRelease = {
+  pinnedVersion: '2026-12-13 (2276c4d)',
+  pinnedTag: SVT_AV1_TRITIUM_TAG,
+  versionMatchToken: '2276c4d',
+  candidates: () => {
+    const base = `https://github.com/Uranite/svt-av1-tritium/releases/download/${SVT_AV1_TRITIUM_TAG}`;
+    if (IS_WIN) {
+      const assets = IS_ARM64
+        ? [
+            {
+              name: 'Windows_arm64_ffms2_armv8.7-a+crypto+sm4+sha3+fp16+sve+sve2+oryon-1.tar.xz',
+              encoded: 'Windows_arm64_ffms2_armv8.7-a%2Bcrypto%2Bsm4%2Bsha3%2Bfp16%2Bsve%2Bsve2%2Boryon-1.tar.xz',
+            },
+            {
+              name: 'Windows_x86-64_ffms2_x86-64-v3+znver2.tar.xz',
+              encoded: 'Windows_x86-64_ffms2_x86-64-v3%2Bznver2.tar.xz',
+            },
+          ]
+        : [
+            {
+              name: 'Windows_x86-64_ffms2_x86-64-v3+znver2.tar.xz',
+              encoded: 'Windows_x86-64_ffms2_x86-64-v3%2Bznver2.tar.xz',
+            },
+            {
+              name: 'Windows_x86-64_ffms2_znver2.tar.xz',
+              encoded: 'Windows_x86-64_ffms2_znver2.tar.xz',
+            },
+          ];
+      return assets.map((a) => ({
+        name: a.name,
+        url: `${base}/${a.encoded}`,
+        tag: SVT_AV1_TRITIUM_TAG,
+      }));
+    }
+    if (IS_MAC) {
+      if (IS_ARM64) {
+        return [
+          {
+            name: 'macOS_arm64_armv8.5-a+simd+crypto+apple-m3.tar.xz',
+            url: `${base}/macOS_arm64_armv8.5-a%2Bsimd%2Bcrypto%2Bapple-m3.tar.xz`,
+            tag: SVT_AV1_TRITIUM_TAG,
+          },
+        ];
+      }
+      return [];
+    }
+    if (IS_ARM64) {
+      return [];
+    }
+    // Linux x86-64: standalone builds first (zero libffms2.so shared library dependency)
+    return [
+      {
+        name: 'Linux_x86-64_x86-64-v3+znver2.tar.xz',
+        url: `${base}/Linux_x86-64_x86-64-v3%2Bznver2.tar.xz`,
+        tag: SVT_AV1_TRITIUM_TAG,
+      },
+      {
+        name: 'Linux_x86-64_znver2.tar.xz',
+        url: `${base}/Linux_x86-64_znver2.tar.xz`,
+        tag: SVT_AV1_TRITIUM_TAG,
+      },
+    ];
+  },
+};
+
+const MKVTOOLNIX_PINNED_VERSION = '103.0';
+const DOVI_TOOL_PINNED_VERSION = '2.3.4';
+const HDR10PLUS_TOOL_PINNED_VERSION = '1.7.2';
 
 export const TOOL_SPECS: ToolSpec[] = [
   {
     id: 'ffmpeg',
     name: 'FFmpeg',
     role: 'Video/Audio decoding, filters, tone mapping, muxing',
-    sourceLabel: 'github.com/BtbN/FFmpeg-Builds',
+    sourceLabel: 'BtbN FFmpeg 8.1 Stable (Verified)',
     exeWin: 'ffmpeg.exe',
     exePosix: 'ffmpeg',
     versionArgs: ['-version'],
-    githubRepo: 'BtbN/FFmpeg-Builds',
-    assetPatternsWin: IS_ARM64
-      ? [/ffmpeg-master-latest-winarm64-gpl\.zip$/i, /ffmpeg-master-latest-win64-gpl\.zip$/i]
-      : [/ffmpeg-master-latest-win64-gpl\.zip$/i],
-    assetPatternsLinux: IS_ARM64
-      ? [/ffmpeg-master-latest-linuxarm64-gpl\.tar\.xz$/i]
-      : [/ffmpeg-master-latest-linux64-gpl\.tar\.xz$/i],
+    pinned: FFMPEG_PINNED_RELEASE,
   },
   {
     id: 'ffprobe',
     name: 'FFprobe',
     role: 'Stream, HDR, audio channels, subtitle & chapter analysis',
-    sourceLabel: 'github.com/BtbN/FFmpeg-Builds',
+    sourceLabel: 'BtbN FFmpeg 8.1 Stable (Verified)',
     exeWin: 'ffprobe.exe',
     exePosix: 'ffprobe',
     versionArgs: ['-version'],
-    githubRepo: 'BtbN/FFmpeg-Builds',
-    assetPatternsWin: IS_ARM64
-      ? [/ffmpeg-master-latest-winarm64-gpl\.zip$/i, /ffmpeg-master-latest-win64-gpl\.zip$/i]
-      : [/ffmpeg-master-latest-win64-gpl\.zip$/i],
-    assetPatternsLinux: IS_ARM64
-      ? [/ffmpeg-master-latest-linuxarm64-gpl\.tar\.xz$/i]
-      : [/ffmpeg-master-latest-linux64-gpl\.tar\.xz$/i],
+    pinned: FFPROBE_PINNED_RELEASE,
   },
   {
     id: 'SvtAv1EncApp',
     name: 'SVT-AV1-Tritium',
     role: 'Primary psychovisual AV1 encoder (Uranite/svt-av1-tritium)',
-    sourceLabel: 'github.com/Uranite/svt-av1-tritium',
+    sourceLabel: `Uranite/svt-av1-tritium · ${SVT_AV1_TRITIUM_TAG}`,
     exeWin: 'SvtAv1EncApp.exe',
     exePosix: 'SvtAv1EncApp',
     versionArgs: ['--version'],
-    githubRepo: 'Uranite/svt-av1-tritium',
-    assetPatternsWin: IS_ARM64
-      ? [
-          /^Windows_arm64.*\.(tar\.xz|zip|exe)$/i,
-          /^Windows_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
-          /^Windows_x86[-_]64.*\.(tar\.xz|zip|exe)$/i,
-        ]
-      : [
-          /^Windows_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
-          /^Windows_x86[-_]64.*\.(tar\.xz|zip|exe)$/i,
-          /(win64|windows.*x64).*\.(tar\.xz|zip|exe)$/i,
-        ],
-    assetPatternsMac: IS_ARM64
-      ? [
-          /^macOS_(arm64|aarch64)_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*(arm64|aarch64)(?!.*ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /^macOS_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
-        ]
-      : [
-          /^macOS_x86[-_]64_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*x86[-_]64(?!.*ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /^macOS_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
-          /(macos|darwin).*\.(tar\.xz|tar\.gz|zip)$/i,
-        ],
-    assetPatternsLinux: IS_ARM64
-      ? [
-          /^Linux_(arm64|aarch64)_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /^Linux_(arm64|aarch64).*\.(tar\.xz|tar\.gz|zip)$/i,
-        ]
-      : [
-          /^Linux_x86[-_]64_(?!ffms2).*x86-64-v3.*\.tar\.xz$/i,
-          /^Linux_x86[-_]64_(?!ffms2).*\.(tar\.xz|tar\.gz|zip)$/i,
-          /^Linux_x86[-_]64.*x86-64-v3.*\.tar\.xz$/i,
-          /^Linux_x86[-_]64.*\.(tar\.xz|tar\.gz|zip)$/i,
-        ],
+    pinned: SVT_AV1_TRITIUM_PINNED,
   },
   {
     id: 'mkvmerge',
     name: 'MKVToolNix (mkvmerge)',
     role: 'Matroska muxing for multi-track Opus, PGS/SRT/ASS & Chapters',
-    sourceLabel: 'mkvtoolnix.download',
+    sourceLabel: `mkvtoolnix.download · v${MKVTOOLNIX_PINNED_VERSION}`,
     exeWin: 'mkvmerge.exe',
     exePosix: 'mkvmerge',
     versionArgs: ['--version'],
     customInstaller: 'mkvtoolnix',
+    pinned: {
+      pinnedVersion: MKVTOOLNIX_PINNED_VERSION,
+      pinnedTag: MKVTOOLNIX_PINNED_VERSION,
+      versionMatchToken: MKVTOOLNIX_PINNED_VERSION,
+      candidates: () =>
+        IS_WIN
+          ? [
+              {
+                name: `mkvtoolnix-64-bit-${MKVTOOLNIX_PINNED_VERSION}.zip`,
+                url: `https://mkvtoolnix.download/windows/releases/${MKVTOOLNIX_PINNED_VERSION}/mkvtoolnix-64-bit-${MKVTOOLNIX_PINNED_VERSION}.zip`,
+                tag: MKVTOOLNIX_PINNED_VERSION,
+              },
+            ]
+          : [],
+    },
   },
   {
     id: 'dovi_tool',
     name: 'dovi_tool',
     role: 'Dolby Vision RPU extraction & injection',
-    sourceLabel: 'github.com/quietvoid/dovi_tool',
+    sourceLabel: `quietvoid/dovi_tool · v${DOVI_TOOL_PINNED_VERSION}`,
     exeWin: 'dovi_tool.exe',
     exePosix: 'dovi_tool',
     versionArgs: ['--version'],
-    githubRepo: 'quietvoid/dovi_tool',
-    assetPatternsWin: IS_ARM64
-      ? [
-          /^dovi_tool-.*(aarch64|arm64).*windows.*\.zip$/i,
-          /^dovi_tool-.*x86[_-]64.*windows.*\.zip$/i,
-        ]
-      : [
-          /^dovi_tool-.*x86[_-]64.*windows.*\.zip$/i,
-          /^dovi_tool-.*(x64|amd64).*windows.*\.zip$/i,
-        ],
-    assetPatternsMac: [
-      /^dovi_tool-.*universal-apple-darwin\.tar\.gz$/i,
-      IS_ARM64
-        ? /^dovi_tool-.*(aarch64|arm64)-apple-darwin\.tar\.gz$/i
-        : /^dovi_tool-.*x86[_-]64-apple-darwin\.tar\.gz$/i,
-      /^dovi_tool-.*apple-darwin\.tar\.gz$/i,
-    ],
-    assetPatternsLinux: IS_ARM64
-      ? [/^dovi_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
-      : [
-          /^dovi_tool-.*x86[_-]64.*linux.*\.tar\.gz$/i,
-          /^dovi_tool-.*(x64|amd64).*linux.*\.tar\.gz$/i,
-        ],
+    pinned: {
+      pinnedVersion: DOVI_TOOL_PINNED_VERSION,
+      pinnedTag: DOVI_TOOL_PINNED_VERSION,
+      versionMatchToken: DOVI_TOOL_PINNED_VERSION,
+      candidates: () => {
+        const base = `https://github.com/quietvoid/dovi_tool/releases/download/${DOVI_TOOL_PINNED_VERSION}`;
+        if (IS_WIN) {
+          const name = IS_ARM64
+            ? `dovi_tool-${DOVI_TOOL_PINNED_VERSION}-aarch64-pc-windows-msvc.zip`
+            : `dovi_tool-${DOVI_TOOL_PINNED_VERSION}-x86_64-pc-windows-msvc.zip`;
+          return [{ name, url: `${base}/${name}`, tag: DOVI_TOOL_PINNED_VERSION }];
+        }
+        if (IS_MAC) {
+          const name = `dovi_tool-${DOVI_TOOL_PINNED_VERSION}-universal-macOS.zip`;
+          return [{ name, url: `${base}/${name}`, tag: DOVI_TOOL_PINNED_VERSION }];
+        }
+        const name = IS_ARM64
+          ? `dovi_tool-${DOVI_TOOL_PINNED_VERSION}-aarch64-unknown-linux-musl.tar.gz`
+          : `dovi_tool-${DOVI_TOOL_PINNED_VERSION}-x86_64-unknown-linux-musl.tar.gz`;
+        return [{ name, url: `${base}/${name}`, tag: DOVI_TOOL_PINNED_VERSION }];
+      },
+    },
   },
   {
     id: 'hdr10plus_tool',
     name: 'hdr10plus_tool',
     role: 'HDR10+ dynamic metadata JSON extraction',
-    sourceLabel: 'github.com/quietvoid/hdr10plus_tool',
+    sourceLabel: `quietvoid/hdr10plus_tool · v${HDR10PLUS_TOOL_PINNED_VERSION}`,
     exeWin: 'hdr10plus_tool.exe',
     exePosix: 'hdr10plus_tool',
     versionArgs: ['--version'],
-    githubRepo: 'quietvoid/hdr10plus_tool',
-    assetPatternsWin: IS_ARM64
-      ? [
-          /^hdr10plus_tool-.*(aarch64|arm64).*windows.*\.zip$/i,
-          /^hdr10plus_tool-.*x86[_-]64.*windows.*\.zip$/i,
-        ]
-      : [
-          /^hdr10plus_tool-.*x86[_-]64.*windows.*\.zip$/i,
-          /^hdr10plus_tool-.*(x64|amd64).*windows.*\.zip$/i,
-        ],
-    assetPatternsMac: [
-      /^hdr10plus_tool-.*universal-apple-darwin\.tar\.gz$/i,
-      IS_ARM64
-        ? /^hdr10plus_tool-.*(aarch64|arm64)-apple-darwin\.tar\.gz$/i
-        : /^hdr10plus_tool-.*x86[_-]64-apple-darwin\.tar\.gz$/i,
-      /^hdr10plus_tool-.*apple-darwin\.tar\.gz$/i,
-    ],
-    assetPatternsLinux: IS_ARM64
-      ? [/^hdr10plus_tool-.*(aarch64|arm64).*linux.*\.tar\.gz$/i]
-      : [
-          /^hdr10plus_tool-.*x86[_-]64.*linux.*\.tar\.gz$/i,
-          /^hdr10plus_tool-.*(x64|amd64).*linux.*\.tar\.gz$/i,
-        ],
+    pinned: {
+      pinnedVersion: HDR10PLUS_TOOL_PINNED_VERSION,
+      pinnedTag: HDR10PLUS_TOOL_PINNED_VERSION,
+      versionMatchToken: HDR10PLUS_TOOL_PINNED_VERSION,
+      candidates: () => {
+        const base = `https://github.com/quietvoid/hdr10plus_tool/releases/download/${HDR10PLUS_TOOL_PINNED_VERSION}`;
+        if (IS_WIN) {
+          const name = IS_ARM64
+            ? `hdr10plus_tool-${HDR10PLUS_TOOL_PINNED_VERSION}-aarch64-pc-windows-msvc.zip`
+            : `hdr10plus_tool-${HDR10PLUS_TOOL_PINNED_VERSION}-x86_64-pc-windows-msvc.zip`;
+          return [{ name, url: `${base}/${name}`, tag: HDR10PLUS_TOOL_PINNED_VERSION }];
+        }
+        if (IS_MAC) {
+          const name = `hdr10plus_tool-${HDR10PLUS_TOOL_PINNED_VERSION}-universal-macOS.zip`;
+          return [{ name, url: `${base}/${name}`, tag: HDR10PLUS_TOOL_PINNED_VERSION }];
+        }
+        const name = IS_ARM64
+          ? `hdr10plus_tool-${HDR10PLUS_TOOL_PINNED_VERSION}-aarch64-unknown-linux-musl.tar.gz`
+          : `hdr10plus_tool-${HDR10PLUS_TOOL_PINNED_VERSION}-x86_64-unknown-linux-musl.tar.gz`;
+        return [{ name, url: `${base}/${name}`, tag: HDR10PLUS_TOOL_PINNED_VERSION }];
+      },
+    },
   },
 ];
+
+function readVerifiedToolsStamp(): Partial<Record<ToolId, string>> {
+  try {
+    if (!fs.existsSync(VERIFIED_TOOLS_STAMP_FILE)) return {};
+    const raw = JSON.parse(fs.readFileSync(VERIFIED_TOOLS_STAMP_FILE, 'utf8'));
+    return raw && typeof raw === 'object' ? (raw as Partial<Record<ToolId, string>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function recordVerifiedToolStamp(toolId: ToolId, pinnedTag: string): void {
+  try {
+    ensurePortableDirs();
+    const cur = readVerifiedToolsStamp();
+    cur[toolId] = pinnedTag;
+    if (toolId === 'ffmpeg') cur.ffprobe = pinnedTag;
+    if (toolId === 'ffprobe') cur.ffmpeg = pinnedTag;
+    fs.writeFileSync(VERIFIED_TOOLS_STAMP_FILE, JSON.stringify(cur, null, 2), 'utf8');
+  } catch {
+    // ignore stamp write issues
+  }
+}
 
 export function ensurePortableDirs(): void {
   fs.mkdirSync(TOOLS_DIR, { recursive: true });
   fs.mkdirSync(TEMP_DIR, { recursive: true });
   fs.mkdirSync(LOGS_DIR, { recursive: true });
+  fs.mkdirSync(UPDATES_DIR, { recursive: true });
 }
 
 export function isPathInsideDir(targetPath: string, baseDir: string): boolean {
@@ -461,6 +589,7 @@ export async function checkToolRunnable(toolId: ToolId): Promise<QuickVersionRes
 
 export async function inspectAllTools(): Promise<ToolInfo[]> {
   ensurePortableDirs();
+  const stamp = readVerifiedToolsStamp();
   return Promise.all(
     TOOL_SPECS.map(async (spec): Promise<ToolInfo> => {
       const foundPath = findToolBinaryPath(spec.id);
@@ -469,6 +598,7 @@ export async function inspectAllTools(): Promise<ToolInfo[]> {
           ? `./tools/${path.relative(TOOLS_DIR, foundPath).replace(/\\/g, '/')}`
           : foundPath
         : `./tools/${IS_WIN ? spec.exeWin : spec.exePosix}`;
+      const pinnedVersion = spec.pinned.pinnedVersion;
 
       if (!foundPath) {
         return {
@@ -478,6 +608,8 @@ export async function inspectAllTools(): Promise<ToolInfo[]> {
           sourceLabel: spec.sourceLabel,
           installed: false,
           version: '—',
+          pinnedVersion,
+          isPinnedMatch: false,
           binaryPath: displayRelPath,
           status: 'missing',
         };
@@ -492,11 +624,18 @@ export async function inspectAllTools(): Promise<ToolInfo[]> {
           sourceLabel: spec.sourceLabel,
           installed: false,
           version: '—',
+          pinnedVersion,
+          isPinnedMatch: false,
           binaryPath: displayRelPath,
           status: 'error',
           error: check.error,
         };
       }
+
+      const versionText = check.version || 'installed';
+      const isPinnedMatch =
+        stamp[spec.id] === spec.pinned.pinnedTag ||
+        versionText.toLowerCase().includes(spec.pinned.versionMatchToken.toLowerCase());
 
       return {
         id: spec.id,
@@ -504,7 +643,9 @@ export async function inspectAllTools(): Promise<ToolInfo[]> {
         role: spec.role,
         sourceLabel: spec.sourceLabel,
         installed: true,
-        version: check.version || 'installed',
+        version: versionText,
+        pinnedVersion,
+        isPinnedMatch,
         binaryPath: displayRelPath,
         status: 'ready',
       };
@@ -523,7 +664,7 @@ function validateAllowedUrl(rawUrl: string): URL {
   return parsed;
 }
 
-async function safeFetchFollowingAllowlist(urlStr: string, headers: Record<string, string>, maxRedirects = 5): Promise<Response> {
+export async function safeFetchFollowingAllowlist(urlStr: string, headers: Record<string, string>, maxRedirects = 5): Promise<Response> {
   let current = urlStr;
   for (let i = 0; i <= maxRedirects; i++) {
     validateAllowedUrl(current);
@@ -654,94 +795,22 @@ async function resolveDownloadCandidates(
   spec: ToolSpec,
   onProgress: (stage: 'downloading' | 'extracting', percent: number, msg: string) => void
 ): Promise<DownloadAssetCandidate[]> {
-  const userAgent = 'MutedNoiseMediaEncoder/1.0';
-
-  if (IS_MAC && (spec.id === 'ffmpeg' || spec.id === 'ffprobe')) {
-    const endpoint =
-      spec.id === 'ffprobe'
-        ? 'https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip'
-        : 'https://evermeet.cx/ffmpeg/getrelease/zip';
-    onProgress('downloading', 5, `Resolving latest macOS static ${spec.name} build from evermeet.cx...`);
-    return [
-      {
-        name: `${spec.id}-macos.zip`,
-        url: endpoint,
-      },
-    ];
-  }
-
-  if (spec.customInstaller === 'mkvtoolnix') {
-    if (!IS_WIN) {
-      const hint = IS_MAC
-        ? 'On macOS, install via Homebrew ("brew install mkvtoolnix") or install MKVToolNix.app — it will be detected automatically.'
-        : 'On Linux, install via your package manager (e.g. "sudo apt install mkvtoolnix" or "sudo pacman -S mkvtoolnix-cli") — it will be detected automatically.';
-      throw new Error(
-        `Automatic portable archive for ${spec.name} is only published for Windows on mkvtoolnix.download. ${hint}`
-      );
-    }
-    onProgress('downloading', 5, 'Checking latest MKVToolNix release on mkvtoolnix.download...');
-    const xmlResp = await safeFetchFollowingAllowlist('https://mkvtoolnix.download/releases.xml', {
-      'User-Agent': userAgent,
-    });
-    const xml = await xmlResp.text();
-    const versionMatch =
-      xml.match(/<latest-source[^>]*\bversion="([0-9.]+)"/i) ||
-      xml.match(/<release[^>]*\bversion="([0-9.]+)"/i);
-    if (!versionMatch) {
-      throw new Error('Could not parse latest MKVToolNix version from mkvtoolnix.download/releases.xml');
-    }
-    const ver = versionMatch[1];
-    const fileName = `mkvtoolnix-64-bit-${ver}.zip`;
-    const url = `https://mkvtoolnix.download/windows/releases/${ver}/${fileName}`;
-    return [{ name: fileName, url, tag: ver }];
-  }
-
-  if (!spec.githubRepo) {
+  if (spec.customInstaller === 'mkvtoolnix' && !IS_WIN) {
+    const hint = IS_MAC
+      ? 'On macOS, install via Homebrew ("brew install mkvtoolnix") or install MKVToolNix.app — it will be detected automatically.'
+      : 'On Linux, install via your package manager (e.g. "sudo apt install mkvtoolnix" or "sudo pacman -S mkvtoolnix-cli") — it will be detected automatically.';
     throw new Error(
-      `Automatic installer is not configured for ${spec.name}; please place ${IS_WIN ? spec.exeWin : spec.exePosix} from ${spec.sourceLabel} inside ./tools/`
+      `Automatic portable archive for ${spec.name} is only published for Windows on mkvtoolnix.download. ${hint}`
     );
   }
 
-  onProgress('downloading', 5, `Querying latest GitHub Release for ${spec.githubRepo}...`);
-
-  const ghHeaders = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': userAgent,
-  };
-  const patterns =
-    (IS_WIN ? spec.assetPatternsWin : IS_MAC ? spec.assetPatternsMac : spec.assetPatternsLinux) ??
-    [];
-
-  type GhRelease = {
-    tag_name?: string;
-    assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
-  };
-
-  const perPage = IS_LINUX && spec.id === 'SvtAv1EncApp' ? 30 : 15;
-  const listResp = await safeFetchFollowingAllowlist(
-    `https://api.github.com/repos/${spec.githubRepo}/releases?per_page=${perPage}`,
-    ghHeaders
+  onProgress(
+    'downloading',
+    5,
+    `Using app-verified ${spec.name} release (${spec.pinned.pinnedVersion})...`
   );
-  const releases = (await listResp.json()) as GhRelease[];
 
-  const candidates: DownloadAssetCandidate[] = [];
-  for (const rel of releases) {
-    const assets = rel.assets ?? [];
-    if (assets.length === 0) continue;
-    for (const pattern of patterns) {
-      const found = assets.find((a) => pattern.test(a.name));
-      if (found) {
-        candidates.push({
-          name: found.name,
-          url: found.browser_download_url,
-          size: found.size,
-          tag: rel.tag_name,
-        });
-        break;
-      }
-    }
-  }
-
+  const candidates = spec.pinned.candidates();
   if (candidates.length > 0) {
     return candidates;
   }
@@ -754,7 +823,7 @@ async function resolveDownloadCandidates(
         ? ' You can install SVT-AV1 via your package manager (e.g. "sudo apt install svt-av1") and it will be detected automatically.'
         : '';
   throw new Error(
-    `No matching ${osLabel} release binary found in ${spec.githubRepo}.${extraHint}`
+    `No prebuilt ${osLabel} binary is bundled for verified ${spec.name} (${spec.pinned.pinnedVersion}).${extraHint}`
   );
 }
 
@@ -1024,7 +1093,8 @@ export async function installOrUpdateTool(
       throw new Error(verify.error || `Failed to launch ${spec.name} after installation.`);
     }
 
-    onProgress('extracting', 100, `${spec.name} updated successfully (${verify.version}).`, true);
+    recordVerifiedToolStamp(toolId, spec.pinned.pinnedTag);
+    onProgress('extracting', 100, `${spec.name} updated to verified build (${verify.version}).`, true);
     const all = await inspectAllTools();
     const updated = all.find((t) => t.id === toolId);
     if (!updated) throw new Error('Tool not found after installation');

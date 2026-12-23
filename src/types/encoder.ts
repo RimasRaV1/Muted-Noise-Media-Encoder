@@ -404,10 +404,71 @@ export interface ToolInfo {
   sourceLabel: string;
   installed: boolean;
   version: string;
+  pinnedVersion?: string;
+  isPinnedMatch?: boolean;
   binaryPath: string;
   status: 'ready' | 'missing' | 'downloading' | 'extracting' | 'error';
   downloadProgress?: number;
   error?: string;
+}
+
+export type UpdatePolicy = 'auto_on_restart' | 'manual_confirm' | 'disabled';
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'staged'
+  | 'applying'
+  | 'error';
+
+export type UpdatePlatformKey =
+  | 'windows-setup'
+  | 'windows-portable'
+  | 'macos-arm64'
+  | 'macos-x64'
+  | 'linux-deb'
+  | 'linux-portable';
+
+export interface AppUpdatePlatformAsset {
+  platformKey: UpdatePlatformKey;
+  fileName: string;
+  url: string;
+  size: number;
+  sha256: string;
+}
+
+export interface AppUpdateReleaseInfo {
+  version: string;
+  displayVersion: string;
+  tagName: string;
+  releaseDate: string;
+  releaseUrl: string;
+  notes: {
+    en: string;
+    lt: string;
+  };
+  asset: AppUpdatePlatformAsset | null;
+}
+
+export interface AppUpdateState {
+  currentVersion: string;
+  currentDisplayVersion: string;
+  platformKey: UpdatePlatformKey;
+  supportsSeamlessRestart: boolean;
+  policy: UpdatePolicy;
+  status: UpdateStatus;
+  updateAvailable: boolean;
+  latest: AppUpdateReleaseInfo | null;
+  downloadProgress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  stagedFilePath: string | null;
+  stagedVersion: string | null;
+  lastCheckedAt: string | null;
+  error: string | null;
 }
 
 export type LogLevel = 'info' | 'cmd' | 'warn' | 'error' | 'success';

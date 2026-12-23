@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Film, Volume2 } from 'lucide-react';
+import { Film, Loader2, Volume2 } from 'lucide-react';
 import type {
   CropValues,
   FilterConfig,
@@ -74,6 +74,8 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
   const [hdrCanvasReady, setHdrCanvasReady] = useState(false);
   const [hdrCanvasTainted, setHdrCanvasTainted] = useState(false);
   const [mediaRevision, setMediaRevision] = useState(0);
+  const [displayedFrameSrc, setDisplayedFrameSrc] = useState<string>(frameSrc);
+  const [frameLoading, setFrameLoading] = useState(false);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const hdrCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -115,10 +117,54 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
     isSdrToHdrMode && hdr?.sdrToHdr?.previewEnabled && !compareOriginalSdr
   );
 
+  const onImgErrorRef = useRef(onImgError);
+  onImgErrorRef.current = onImgError;
+
+  // Reset displayed frame immediately when switching files
+  useEffect(() => {
+    setDisplayedFrameSrc(frameSrc);
+    setFrameLoading(Boolean(frameSrc));
+  }, [probe?.filePath]);
+
+  // Preload new full-resolution PNG frames in the background so the previous frame stays visible with zero flicker
+  useEffect(() => {
+    if (!frameSrc) {
+      setDisplayedFrameSrc('');
+      setFrameLoading(false);
+      return;
+    }
+    if (frameSrc === displayedFrameSrc) {
+      setFrameLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setFrameLoading(true);
+    const loader = new Image();
+    loader.crossOrigin = 'anonymous';
+    loader.referrerPolicy = 'no-referrer';
+    loader.onload = () => {
+      if (cancelled) return;
+      setDisplayedFrameSrc(frameSrc);
+      setFrameLoading(false);
+    };
+    loader.onerror = () => {
+      if (cancelled) return;
+      setFrameLoading(false);
+      onImgErrorRef.current();
+    };
+    loader.src = frameSrc;
+    return () => {
+      cancelled = true;
+      loader.onload = null;
+      loader.onerror = null;
+      loader.src = '';
+    };
+  }, [frameSrc, displayedFrameSrc]);
+
   useEffect(() => {
     setHdrCanvasReady(false);
     setHdrCanvasTainted(false);
-  }, [frameSrc]);
+  }, [displayedFrameSrc]);
 
   // Real-time O(1) LUT SDR -> HDR preview renderer (Rec.709 sRGB safe, never applies BT.2020 matrix on screen)
   useEffect(() => {
@@ -135,7 +181,7 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
       const natH = srcEl.naturalHeight;
       if (!natW || !natH) return;
 
-      const maxDim = isFullscreen ? 1440 : 960;
+      const maxDim = isFullscreen ? 2560 : 1280;
       const scale = Math.min(1, maxDim / Math.max(natW, natH));
       const w = Math.max(2, Math.round(natW * scale));
       const h = Math.max(2, Math.round(natH * scale));
@@ -413,12 +459,15 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
           <div className="absolute inset-0 flex items-center justify-center overflow-hidden">
             <img
               ref={imgRef}
-              src={frameSrc}
+              src={displayedFrameSrc || frameSrc}
               alt={probe.fileName}
               crossOrigin="anonymous"
               referrerPolicy="no-referrer"
               draggable={false}
-              onLoad={() => setMediaRevision((r) => r + 1)}
+              onLoad={() => {
+                setFrameLoading(false);
+                setMediaRevision((r) => r + 1);
+              }}
               onError={onImgError}
               className="shrink-0 object-fill transition-transform duration-150 pointer-events-none"
               style={{
@@ -429,6 +478,12 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
                     : undefined,
               }}
             />
+
+            {frameLoading && (
+              <div className="absolute bottom-2.5 left-2.5 z-10 p-1.5 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 pointer-events-none">
+                <Loader2 className="w-3.5 h-3.5 text-[#7AB7FF] animate-spin" />
+              </div>
+            )}
 
             {/* Real-time O(1) LUT SDR -> HDR Preview Canvas Overlay (Rec.709 sRGB space) */}
             {showSdrToHdrPreview && (

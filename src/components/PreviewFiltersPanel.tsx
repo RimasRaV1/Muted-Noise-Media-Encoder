@@ -70,10 +70,51 @@ export const PreviewFiltersPanel: React.FC<PreviewFiltersPanelProps> = ({
   );
   const deinterlaceActive = filters.deinterlace !== 'none';
 
+  const [debouncedPreviewTimeSec, setDebouncedPreviewTimeSec] = useState(previewTimeSec);
+
+  // Debounce rapid timeline slider drags so full-res 4K PNG extraction stays responsive
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedPreviewTimeSec(previewTimeSec);
+    }, 110);
+    return () => window.clearTimeout(timer);
+  }, [previewTimeSec]);
+
+  // Reset immediately when loading a new file
+  useEffect(() => {
+    setDebouncedPreviewTimeSec(previewTimeSec);
+  }, [probe?.filePath]);
+
+  const previewHdrOptions = useMemo(() => {
+    if (!probe || isAudioOnlyInput || probe.hdr.format === 'SDR') {
+      return { hdrMode: 'none' as const };
+    }
+    const isDovi5 = /^\s*(?:profile\s*)?5(?:\b|\.)/i.test(probe.hdr.dolbyVisionProfile || '');
+    const hdrMode = isDovi5
+      ? ('dovi5' as const)
+      : probe.hdr.format === 'HLG' ||
+          probe.hdr.colorTransfer.toLowerCase().includes('arib-std-b67')
+        ? ('hlg' as const)
+        : ('pq' as const);
+
+    const rawAlgo = hdr?.strategy === 'tonemap_sdr' ? hdr.toneMapAlgorithm : 'hable';
+    const toneMapAlgorithm: 'hable' | 'mobius' | 'reinhard' =
+      rawAlgo === 'mobius' || rawAlgo === 'reinhard' ? rawAlgo : 'hable';
+    const targetPeakNits =
+      hdr?.strategy === 'tonemap_sdr' && hdr.targetPeakNits ? hdr.targetPeakNits : 100;
+
+    return { hdrMode, toneMapAlgorithm, targetPeakNits };
+  }, [probe, isAudioOnlyInput, hdr?.strategy, hdr?.toneMapAlgorithm, hdr?.targetPeakNits]);
+
   const frameSrc = useMemo(() => {
     if (!probe || isAudioOnlyInput || !probe.filePath) return '';
-    return getLocalFrameUrl(probe.filePath, previewTimeSec, filters.deinterlace);
-  }, [probe, isAudioOnlyInput, previewTimeSec, filters.deinterlace]);
+    return getLocalFrameUrl(
+      probe.filePath,
+      debouncedPreviewTimeSec,
+      filters.deinterlace,
+      previewHdrOptions
+    );
+  }, [probe, isAudioOnlyInput, debouncedPreviewTimeSec, filters.deinterlace, previewHdrOptions]);
 
   useEffect(() => {
     setImgError(false);
