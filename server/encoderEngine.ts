@@ -53,6 +53,19 @@ const execFileAsync = promisify(execFile);
 const OOM_ERROR_RE =
   /SvtMalloc\[fatal\]|allocate memory failed|out of memory|Cannot allocate memory|ENOMEM/i;
 
+interface SvtOomTier {
+  lp: number;
+  lookahead: number;
+  ffmpegThreads: number;
+}
+
+const SVT_OOM_SAFE_TIERS: readonly SvtOomTier[] = [
+  { lp: 3, lookahead: 33, ffmpegThreads: 2 }, // Tier 1: ~2.2–2.8 GB @ 4K 10-bit
+  { lp: 2, lookahead: 24, ffmpegThreads: 2 }, // Tier 2: ~1.5–2.0 GB @ 4K 10-bit
+  { lp: 1, lookahead: 16, ffmpegThreads: 2 }, // Tier 3: ~1.0–1.4 GB @ 4K 10-bit
+  { lp: 1, lookahead: 8, ffmpegThreads: 1 },  // Tier 4: ~0.7–1.0 GB emergency rescue
+];
+
 interface TritiumMemoryBudget {
   effectiveWorkers: number;
   svtLp: number | null;
@@ -89,6 +102,75 @@ function setOrReplaceCliFlag(args: string[], flag: string, value: string): strin
   return out;
 }
 
+function getSvtTierConfig(
+  budget: TritiumMemoryBudget,
+  oomTier: number,
+  maxClipLookahead?: number | null
+): { lp: number | null; lookahead: number | null; ffmpegThreads: number } {
+  const clampLa = (la: number | null): number | null => {
+    if (maxClipLookahead && maxClipLookahead > 0) {
+      return la !== null ? Math.min(la, maxClipLookahead) : maxClipLookahead;
+    }
+    return la;
+  };
+
+  if (oomTier <= 0) {
+    return {
+      lp: budget.svtLp,
+      lookahead: clampLa(budget.svtLookaheadCap),
+      ffmpegThreads: budget.ffmpegDecodeThreads,
+    };
+  }
+
+  const tier = SVT_OOM_SAFE_TIERS[Math.min(oomTier - 1, SVT_OOM_SAFE_TIERS.length - 1)];
+  const lp = budget.svtLp !== null ? Math.min(budget.svtLp, tier.lp) : tier.lp;
+  const laBase =
+    budget.svtLookaheadCap !== null
+      ? Math.min(budget.svtLookaheadCap, tier.lookahead)
+      : tier.lookahead;
+  return {
+    lp,
+    lookahead: clampLa(laBase),
+    ffmpegThreads: Math.min(budget.ffmpegDecodeThreads, tier.ffmpegThreads),
+  };
+}
+
+function nextSafeOomTier(
+  currentTier: number,
+  budget: TritiumMemoryBudget,
+  maxClipLookahead?: number | null
+): number {
+  const cur = getSvtTierConfig(budget, currentTier, maxClipLookahead);
+  for (let t = Math.max(1, currentTier + 1); t <= SVT_OOM_SAFE_TIERS.length; t++) {
+    const cand = getSvtTierConfig(budget, t, maxClipLookahead);
+    const lpLower =
+      cand.lp !== null && (cur.lp === null || cand.lp < cur.lp);
+    const laLower =
+      cand.lookahead !== null && (cur.lookahead === null || cand.lookahead < cur.lookahead);
+    if (lpLower || laLower || t === SVT_OOM_SAFE_TIERS.length) {
+      return t;
+    }
+  }
+  return SVT_OOM_SAFE_TIERS.length;
+}
+
+function applySvtMemoryTier(
+  params: string[],
+  budget: TritiumMemoryBudget,
+  oomTier: number,
+  maxClipLookahead?: number | null
+): { args: string[]; lp: number | null; lookahead: number | null; ffmpegThreads: number } {
+  const cfg = getSvtTierConfig(budget, oomTier, maxClipLookahead);
+  let next = params;
+  if (cfg.lp !== null) {
+    next = setOrReplaceCliFlag(next, '--lp', String(cfg.lp));
+  }
+  if (cfg.lookahead !== null) {
+    next = setOrReplaceCliFlag(next, '--lookahead', String(cfg.lookahead));
+  }
+  return { args: next, ...cfg };
+}
+
 function computeTritiumMemoryBudget(
   requestedWorkers: number,
   outputPixels: number,
@@ -97,13 +179,15 @@ function computeTritiumMemoryBudget(
   const totalCpus = Math.max(2, os.cpus().length || 4);
   const totalRamGb = os.totalmem() / 1024 ** 3;
   const freeRamGb = os.freemem() / 1024 ** 3;
+  // Windows needs extra headroom for OS page/heap fragmentation + WebView2 + FFmpeg decoder
   const usableRamGb = IS_WIN
-    ? Math.max(1.5, freeRamGb - 1.5)
+    ? Math.max(1.5, freeRamGb - 1.8)
     : Math.max(1.5, Math.max(freeRamGb - 1.5, totalRamGb * 0.5));
 
   const isUhd4k = outputPixels >= 3_500_000;
   const isQhd1440 = outputPixels >= 2_000_000;
-  const estRamPerWorkerGb = isUhd4k ? 3.2 : isQhd1440 ? 1.8 : 1.0;
+  // 4K 10-bit SVT-AV1-Tritium (with variance-boost + grain + sharp-tx) needs ~4.5 GB per worker to stay OOM-safe
+  const estRamPerWorkerGb = isUhd4k ? 4.5 : isQhd1440 ? 2.2 : 1.1;
 
   const maxWorkersByRam = Math.max(1, Math.floor(usableRamGb / estRamPerWorkerGb));
   const effectiveWorkers = Math.max(1, Math.min(requestedWorkers, maxWorkersByRam));
@@ -119,7 +203,20 @@ function computeTritiumMemoryBudget(
     const rawPerWorkerCpus = Math.max(2, Math.floor(totalCpus / effectiveWorkers));
     if (isUhd4k) {
       const lpCap =
-        ramPerWorkerGb < 4.5 ? 4 : ramPerWorkerGb < 7.5 ? 6 : effectiveWorkers > 1 ? 8 : 10;
+        ramPerWorkerGb < 3.0
+          ? 2
+          : ramPerWorkerGb < 6.5
+            ? 3
+            : ramPerWorkerGb < 9.5
+              ? 4
+              : ramPerWorkerGb < 13.5
+                ? 6
+                : effectiveWorkers > 1
+                  ? 6
+                  : 8;
+      svtLp = Math.min(rawPerWorkerCpus, lpCap);
+    } else if (isQhd1440) {
+      const lpCap = ramPerWorkerGb < 3.5 ? 4 : ramPerWorkerGb < 6.5 ? 6 : 8;
       svtLp = Math.min(rawPerWorkerCpus, lpCap);
     } else if (effectiveWorkers > 1) {
       svtLp = Math.min(rawPerWorkerCpus, 8);
@@ -128,11 +225,28 @@ function computeTritiumMemoryBudget(
     }
   }
 
-  if (!userSetLookahead && isUhd4k && ramPerWorkerGb < 6.0) {
-    svtLookaheadCap = ramPerWorkerGb < 3.5 ? 33 : 40;
+  if (!userSetLookahead) {
+    if (isUhd4k) {
+      // SVT-AV1-Tritium defaults to 120-frame lookahead which consumes >6-8 GB at 4K 10-bit;
+      // cap lookahead progressively unless abundant RAM per worker is available.
+      if (ramPerWorkerGb < 3.0) {
+        svtLookaheadCap = 24;
+      } else if (ramPerWorkerGb < 6.5) {
+        svtLookaheadCap = 33;
+      } else if (ramPerWorkerGb < 10.5) {
+        svtLookaheadCap = 40;
+      } else if (ramPerWorkerGb < 14.5) {
+        svtLookaheadCap = 60;
+      }
+    } else if (isQhd1440 && ramPerWorkerGb < 3.5) {
+      svtLookaheadCap = 40;
+    }
   }
 
-  const ffmpegDecodeThreads = Math.max(2, Math.min(4, Math.floor(totalCpus / effectiveWorkers)));
+  const ffmpegDecodeThreads = Math.max(
+    2,
+    Math.min(isUhd4k && ramPerWorkerGb < 6.5 ? 2 : 4, Math.floor(totalCpus / effectiveWorkers))
+  );
 
   return {
     effectiveWorkers,
@@ -3143,7 +3257,7 @@ while ($true) { Start-Sleep -Seconds 30 }
     segments: SegmentPlanItem[];
     calibrationMode: CalibrationAnalysisMode;
     progressRange: [number, number];
-  }): Promise<{ globalCrf: number; chunkComplexityWeights: number[] | null }> {
+  }): Promise<{ globalCrf: number; chunkComplexityWeights: number[] | null; oomTier: number }> {
     const {
       job,
       cfg,
@@ -3181,6 +3295,7 @@ while ($true) { Start-Sleep -Seconds 30 }
       '--preset',
       String(probePreset),
     ]);
+    let calOomTier = 0;
 
     const encodeWindowToSize = async (
       windowId: number,
@@ -3192,78 +3307,96 @@ while ($true) { Start-Sleep -Seconds 30 }
       segPlan?: SegmentPlanItem
     ): Promise<number> => {
       const outPath = path.join(calDir, outName);
-      await safeRemovePath(outPath, 2);
+      // Short calibration probes never benefit from huge lookahead pools (e.g. 120 frames for a 120-frame clip)
+      const clipLookaheadCap = Math.max(16, Math.min(33, Math.floor(windowFrames / 3)));
 
-      const ffArgs: string[] = [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-threads',
-        String(memBudget.ffmpegDecodeThreads),
-      ];
-      if (segPlan && segPlan.startFrame > 0) {
-        if (segPlan.seekOffsetSec > 0) {
-          ffArgs.push('-ss', segPlan.seekOffsetSec.toFixed(3));
+      const maxAttempts = SVT_OOM_SAFE_TIERS.length + 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        await safeRemovePath(outPath, 2);
+
+        const baseSvtParams = buildTritiumParamsArgs(cfg, {
+          includePlaceholderPaths: false,
+          crfOverride: crf,
+          presetOverride: preset,
+          forceCrfMode: true,
+        });
+        const applied = applySvtMemoryTier(baseSvtParams, memBudget, calOomTier, clipLookaheadCap);
+
+        const ffArgs: string[] = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-threads',
+          String(applied.ffmpegThreads),
+        ];
+        if (segPlan && segPlan.startFrame > 0) {
+          if (segPlan.seekOffsetSec > 0) {
+            ffArgs.push('-ss', segPlan.seekOffsetSec.toFixed(3));
+          }
+          ffArgs.push('-copyts');
+        } else if (seekSec > 0.25) {
+          ffArgs.push('-ss', seekSec.toFixed(3));
         }
-        ffArgs.push('-copyts');
-      } else if (seekSec > 0.25) {
-        ffArgs.push('-ss', seekSec.toFixed(3));
-      }
 
-      ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
+        ffArgs.push('-i', cfg.inputPath, '-map', '0:v:0', '-an', '-sn', '-dn');
 
-      const clipVf: string[] = [];
-      if (segPlan && segPlan.startFrame > 0) {
-        clipVf.push(`select='gte(t,${segPlan.midpointPts.toFixed(6)})'`, 'setpts=PTS-STARTPTS');
-      }
-      clipVf.push(...vfChain);
-      if (clipVf.length > 0) {
-        ffArgs.push('-vf', clipVf.join(','));
-      }
-      ffArgs.push(
-        '-fps_mode',
-        'passthrough',
-        '-frames:v',
-        String(windowFrames),
-        '-pix_fmt',
-        'yuv420p10le',
-        '-strict',
-        '-1',
-        '-f',
-        'yuv4mpegpipe',
-        '-'
-      );
-
-      let svtParams = buildTritiumParamsArgs(cfg, {
-        includePlaceholderPaths: false,
-        crfOverride: crf,
-        presetOverride: preset,
-        forceCrfMode: true,
-      });
-      if (memBudget.svtLp !== null) {
-        svtParams = setOrReplaceCliFlag(svtParams, '--lp', String(memBudget.svtLp));
-      }
-      if (memBudget.svtLookaheadCap !== null) {
-        svtParams = setOrReplaceCliFlag(
-          svtParams,
-          '--lookahead',
-          String(memBudget.svtLookaheadCap)
+        const clipVf: string[] = [];
+        if (segPlan && segPlan.startFrame > 0) {
+          clipVf.push(`select='gte(t,${segPlan.midpointPts.toFixed(6)})'`, 'setpts=PTS-STARTPTS');
+        }
+        clipVf.push(...vfChain);
+        if (clipVf.length > 0) {
+          ffArgs.push('-vf', clipVf.join(','));
+        }
+        ffArgs.push(
+          '-fps_mode',
+          'passthrough',
+          '-frames:v',
+          String(windowFrames),
+          '-pix_fmt',
+          'yuv420p10le',
+          '-strict',
+          '-1',
+          '-f',
+          'yuv4mpegpipe',
+          '-'
         );
-      }
-      const svtArgs = ['-i', 'stdin', ...svtParams, '--progress', '2', '-b', outPath];
 
-      await this.runTritiumChunkPipe(
-        job,
-        ffmpegBin,
-        ffArgs,
-        svtBin,
-        svtArgs,
-        windowId,
-        windowFrames,
-        () => {
-          // probe-level progress is reported cleanly per completed window
+        const svtArgs = ['-i', 'stdin', ...applied.args, '--progress', '2', '-b', outPath];
+
+        try {
+          await this.runTritiumChunkPipe(
+            job,
+            ffmpegBin,
+            ffArgs,
+            svtBin,
+            svtArgs,
+            windowId,
+            windowFrames,
+            () => {
+              // probe-level progress is reported cleanly per completed window
+            }
+          );
+          break;
+        } catch (err) {
+          await safeRemovePath(outPath, 2);
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && attempt < maxAttempts) {
+            const nextTier = nextSafeOomTier(calOomTier, memBudget, clipLookaheadCap);
+            calOomTier = nextTier;
+            const nextCfg = getSvtTierConfig(memBudget, calOomTier, clipLookaheadCap);
+            this.appendLog(
+              'warn',
+              'Calibration',
+              `Calibration probe #${windowId} hit memory allocation limit — stepping down to low-RAM Tier ${calOomTier} (--lp ${nextCfg.lp ?? 1}, --lookahead ${nextCfg.lookahead ?? 16}) and retrying (${attempt}/${maxAttempts - 1})...`
+            );
+            // Give OS time to release virtual memory from the exited encoder process
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          throw err;
         }
-      );
+      }
 
       if (job.status !== 'running') {
         await safeRemovePath(outPath, 2);
@@ -3335,7 +3468,7 @@ while ($true) { Start-Sleep -Seconds 30 }
 
         await Promise.all(Array.from({ length: probeWorkers }, () => runScanWorker()));
         if (job.status !== 'running') {
-          return { globalCrf: initialCrf, chunkComplexityWeights: null };
+          return { globalCrf: initialCrf, chunkComplexityWeights: null, oomTier: calOomTier };
         }
 
         const totalFastBytes = chunkFastBytes.reduce((acc, b) => acc + b, 0);
@@ -3393,20 +3526,25 @@ while ($true) { Start-Sleep -Seconds 30 }
           this.broadcastQueue();
 
           let sumBytes = 0;
-          await Promise.all(
-            repWindows.map(async (w, i) => {
+          const repQueue = repWindows.map((w, i) => ({ w, i }));
+          const repConcurrency = calOomTier > 0 ? 1 : Math.max(1, Math.min(probeWorkers, repQueue.length));
+          const runRepWorker = async () => {
+            while (job.status === 'running') {
+              const item = repQueue.shift();
+              if (!item) break;
               const b = await encodeWindowToSize(
-                10000 + probeNum * 100 + i,
+                10000 + probeNum * 100 + item.i,
                 0,
-                w.frames,
+                item.w.frames,
                 testCrf,
                 probePreset,
-                `rep_p${probeNum}_${i}.ivf`,
-                w.seg
+                `rep_p${probeNum}_${item.i}.ivf`,
+                item.w.seg
               );
               sumBytes += b;
-            })
-          );
+            }
+          };
+          await Promise.all(Array.from({ length: repConcurrency }, () => runRepWorker()));
           if (job.status !== 'running' || sumBytes <= 0) return 0;
           const repKbps = ((sumBytes * 8) / (Math.max(0.5, totalRepDurSec) * 1000)) * probePresetRateFactor;
           return repKbps;
@@ -3414,7 +3552,7 @@ while ($true) { Start-Sleep -Seconds 30 }
 
         const repKbps1 = await measureRepKbps(1, initialCrf);
         if (job.status !== 'running' || repKbps1 <= 0) {
-          return { globalCrf: initialCrf, chunkComplexityWeights };
+          return { globalCrf: initialCrf, chunkComplexityWeights, oomTier: calOomTier };
         }
         const repFastKbps = (totalRepFastBytes * 8) / (Math.max(0.5, totalRepDurSec) * 1000);
         const presetScaleRatio = Math.max(0.4, Math.min(2.2, repKbps1 / Math.max(1, repFastKbps)));
@@ -3439,7 +3577,7 @@ while ($true) { Start-Sleep -Seconds 30 }
           if (crf2 !== initialCrf) {
             const repKbps2 = await measureRepKbps(2, crf2);
             if (job.status !== 'running' || repKbps2 <= 0) {
-              return { globalCrf: crf2, chunkComplexityWeights };
+              return { globalCrf: crf2, chunkComplexityWeights, oomTier: calOomTier };
             }
             const fullMovieKbps2 = fullMovieKbps1 * (repKbps2 / Math.max(1, repKbps1));
             const slope =
@@ -3471,7 +3609,7 @@ while ($true) { Start-Sleep -Seconds 30 }
         }
 
         job.progress = Math.max(job.progress, maxPct);
-        return { globalCrf: finalCrf, chunkComplexityWeights };
+        return { globalCrf: finalCrf, chunkComplexityWeights, oomTier: calOomTier };
       }
 
       // ============================================================
@@ -3552,7 +3690,8 @@ while ($true) { Start-Sleep -Seconds 30 }
           }
         };
 
-        await Promise.all(Array.from({ length: probeWorkers }, () => runWorker()));
+        const activeProbeWorkers = calOomTier > 0 ? 1 : probeWorkers;
+        await Promise.all(Array.from({ length: activeProbeWorkers }, () => runWorker()));
         if (job.status !== 'running' || sumBytes <= 0) return 0;
         return ((sumBytes * 8) / (Math.max(1, totalSampleSec) * 1000)) * probePresetRateFactor;
       };
@@ -3562,7 +3701,7 @@ while ($true) { Start-Sleep -Seconds 30 }
       // Probe 1
       const kbps1 = await runFastProbe(1, 3, initialCrf);
       if (job.status !== 'running' || kbps1 <= 0) {
-        return { globalCrf: initialCrf, chunkComplexityWeights: null };
+        return { globalCrf: initialCrf, chunkComplexityWeights: null, oomTier: calOomTier };
       }
       history.push({ crf: initialCrf, kbps: kbps1 });
       this.appendLog(
@@ -3583,7 +3722,7 @@ while ($true) { Start-Sleep -Seconds 30 }
         if (crf2 !== initialCrf) {
           const kbps2 = await runFastProbe(2, 3, crf2);
           if (job.status !== 'running' || kbps2 <= 0) {
-            return { globalCrf: crf2, chunkComplexityWeights: null };
+            return { globalCrf: crf2, chunkComplexityWeights: null, oomTier: calOomTier };
           }
           history.push({ crf: crf2, kbps: kbps2 });
           this.appendLog(
@@ -3627,7 +3766,7 @@ while ($true) { Start-Sleep -Seconds 30 }
         `Calibrated Global CRF ${chosenCrf}${bestMatch ? ` (~${Math.round(bestMatch.kbps)} kb/s vs target ${targetVideoKbps} kb/s)` : ''}.`
       );
       job.progress = Math.max(job.progress, maxPct);
-      return { globalCrf: chosenCrf, chunkComplexityWeights: null };
+      return { globalCrf: chosenCrf, chunkComplexityWeights: null, oomTier: calOomTier };
     } finally {
       await safeRemovePath(calDir, 2);
     }
@@ -4476,7 +4615,7 @@ while ($true) { Start-Sleep -Seconds 30 }
               );
               const workerCount = memBudget.effectiveWorkers;
               let activeWorkersCap = workerCount;
-              let oomSafeMode = false;
+              let oomSafeTier = 0;
 
               if (workerCount < requestedWorkers) {
                 this.appendLog(
@@ -4562,6 +4701,10 @@ while ($true) { Start-Sleep -Seconds 30 }
                   if (job.status !== 'running') return;
                   calibratedGlobalCrf = calResult.globalCrf;
                   chunkComplexityWeights = calResult.chunkComplexityWeights;
+                  if (calResult.oomTier > oomSafeTier) {
+                    oomSafeTier = calResult.oomTier;
+                    activeWorkersCap = 1;
+                  }
                   checkpoint.calibratedGlobalCrf = calibratedGlobalCrf;
                   checkpoint.calibrationMode = tritiumCalMode;
                   checkpoint.chunkComplexityWeights = chunkComplexityWeights;
@@ -4830,7 +4973,8 @@ while ($true) { Start-Sleep -Seconds 30 }
                         );
                       }
 
-                      const decodeThreads = oomSafeMode ? 2 : memBudget.ffmpegDecodeThreads;
+                      const tierCfg = getSvtTierConfig(memBudget, oomSafeTier);
+                      const decodeThreads = tierCfg.ffmpegThreads;
                       const ffArgs: string[] = [
                         '-hide_banner',
                         '-loglevel',
@@ -4871,30 +5015,8 @@ while ($true) { Start-Sleep -Seconds 30 }
                         '-'
                       );
 
-                      const applyMemFlags = (params: string[]): string[] => {
-                        let next = params;
-                        if (oomSafeMode) {
-                          const retryNum = oomRetryCount.get(seg.index) ?? 1;
-                          next = setOrReplaceCliFlag(next, '--lp', retryNum >= 2 ? '2' : '3');
-                          next = setOrReplaceCliFlag(
-                            next,
-                            '--lookahead',
-                            retryNum >= 2 ? '24' : '33'
-                          );
-                        } else {
-                          if (memBudget.svtLp !== null) {
-                            next = setOrReplaceCliFlag(next, '--lp', String(memBudget.svtLp));
-                          }
-                          if (memBudget.svtLookaheadCap !== null) {
-                            next = setOrReplaceCliFlag(
-                              next,
-                              '--lookahead',
-                              String(memBudget.svtLookaheadCap)
-                            );
-                          }
-                        }
-                        return next;
-                      };
+                      const applyMemFlags = (params: string[]): string[] =>
+                        applySvtMemoryTier(params, memBudget, oomSafeTier).args;
 
                       if (chunkPasses === 2 && targetVideoKbps) {
                         const svtPass1Params = applyMemFlags(
@@ -5146,17 +5268,21 @@ while ($true) { Start-Sleep -Seconds 30 }
                       const errMsg = err instanceof Error ? err.message : String(err);
                       const prevRetries = oomRetryCount.get(seg.index) ?? 0;
 
-                      if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && prevRetries < 2) {
+                      const maxOomRetries = SVT_OOM_SAFE_TIERS.length + 1;
+                      if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && prevRetries < maxOomRetries) {
                         const nextRetry = prevRetries + 1;
                         oomRetryCount.set(seg.index, nextRetry);
-                        oomSafeMode = true;
+                        oomSafeTier = nextSafeOomTier(oomSafeTier, memBudget);
+                        const nextCfg = getSvtTierConfig(memBudget, oomSafeTier);
                         activeWorkersCap = 1;
-                        pendingQueue.unshift(seg);
                         this.appendLog(
                           'warn',
                           'Segments',
-                          `Seg #${seg.index + 1} hit memory allocation limit — switching to low-RAM safe mode (1 worker, --lp ${nextRetry >= 2 ? 2 : 3}, --lookahead ${nextRetry >= 2 ? 24 : 33}) and retrying (${nextRetry}/2)...`
+                          `Seg #${seg.index + 1} hit memory allocation limit — switching to low-RAM Tier ${oomSafeTier} (1 worker, --lp ${nextCfg.lp ?? 1}, --lookahead ${nextCfg.lookahead ?? 8}) and retrying (${nextRetry}/${maxOomRetries})...`
                         );
+                        // Pause briefly so OS reclaims virtual memory from the crashed process before retrying
+                        await new Promise((r) => setTimeout(r, 2000));
+                        pendingQueue.unshift(seg);
                       } else if (job.status === 'running' && !poolError) {
                         poolError = err instanceof Error ? err : new Error(errMsg);
                         await this.killAllActiveChildren();
@@ -5241,23 +5367,6 @@ while ($true) { Start-Sleep -Seconds 30 }
             await safeRemovePath(videoIvfTmp, 2);
             await safeRemovePath(svtStatPath, 2);
 
-            const ffPipeArgs: string[] = [
-              '-hide_banner',
-              '-loglevel',
-              'error',
-              '-i',
-              cfg.inputPath,
-              '-map',
-              '0:v:0',
-              '-an',
-              '-sn',
-              '-dn',
-            ];
-            if (vfChain.length > 0) {
-              ffPipeArgs.push('-vf', vfChain.join(','));
-            }
-            ffPipeArgs.push('-pix_fmt', 'yuv420p10le', '-strict', '-1', '-f', 'yuv4mpegpipe', '-');
-
             const singlePlannedDims = cfg.probe
               ? computePlannedDimensions(cfg.probe.width, cfg.probe.height, cfg.filters)
               : null;
@@ -5271,6 +5380,7 @@ while ($true) { Start-Sleep -Seconds 30 }
             const nonVideoOverhead = getNonVideoOverhead();
 
             let singleGlobalCrf: number | null = null;
+            let singleOomTier = 0;
             let singleStartPct = videoProgressStart;
             if (isTritiumGlobalCrf && targetBudget) {
               if (
@@ -5310,6 +5420,9 @@ while ($true) { Start-Sleep -Seconds 30 }
                 });
                 if (job.status !== 'running') return;
                 singleGlobalCrf = calRes.globalCrf;
+                if (calRes.oomTier > 0) {
+                  singleOomTier = Math.max(singleOomTier, calRes.oomTier);
+                }
                 checkpoint.calibratedGlobalCrf = singleGlobalCrf;
                 checkpoint.calibrationMode = 'fast_sample';
                 writeCheckpoint();
@@ -5317,8 +5430,41 @@ while ($true) { Start-Sleep -Seconds 30 }
               }
             }
 
-            const buildSingleSvtArgs = (pass: 1 | 2 | null, outTarget: string): string[] => {
-              let params = buildTritiumParamsArgs(cfg, {
+            const singleBudget = computeTritiumMemoryBudget(
+              1,
+              singlePixels,
+              buildTritiumParamsArgs(cfg, { includePlaceholderPaths: false })
+            );
+
+            const buildSingleFfPipeArgs = (oomTier: number): string[] => {
+              const tierCfg = getSvtTierConfig(singleBudget, oomTier);
+              const args: string[] = [
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-threads',
+                String(tierCfg.ffmpegThreads),
+                '-i',
+                cfg.inputPath,
+                '-map',
+                '0:v:0',
+                '-an',
+                '-sn',
+                '-dn',
+              ];
+              if (vfChain.length > 0) {
+                args.push('-vf', vfChain.join(','));
+              }
+              args.push('-pix_fmt', 'yuv420p10le', '-strict', '-1', '-f', 'yuv4mpegpipe', '-');
+              return args;
+            };
+
+            const buildSingleSvtArgs = (
+              pass: 1 | 2 | null,
+              outTarget: string,
+              oomTier: number
+            ): string[] => {
+              const baseParams = buildTritiumParamsArgs(cfg, {
                 rpuPath: extractedRpuPath,
                 hdr10pPath: extractedHdr10pPath,
                 includePlaceholderPaths: false,
@@ -5328,18 +5474,8 @@ while ($true) { Start-Sleep -Seconds 30 }
                 crfOverride: singleGlobalCrf,
                 forceCrfMode: singleGlobalCrf !== null,
               });
-              const budget = computeTritiumMemoryBudget(1, singlePixels, params);
-              if (budget.svtLp !== null) {
-                params = setOrReplaceCliFlag(params, '--lp', String(budget.svtLp));
-              }
-              if (budget.svtLookaheadCap !== null) {
-                params = setOrReplaceCliFlag(
-                  params,
-                  '--lookahead',
-                  String(budget.svtLookaheadCap)
-                );
-              }
-              return ['-i', 'stdin', ...params, '--progress', '2', '-b', outTarget];
+              const applied = applySvtMemoryTier(baseParams, singleBudget, oomTier);
+              return ['-i', 'stdin', ...applied.args, '--progress', '2', '-b', outTarget];
             };
 
             const handleSingleSizePoll = (encodedFrames: number) => {
@@ -5358,56 +5494,79 @@ while ($true) { Start-Sleep -Seconds 30 }
               }
             };
 
+            const runSinglePassWithOomRetry = async (
+              pass: 1 | 2 | null,
+              outTarget: string,
+              range: [number, number],
+              stagePrefix: string,
+              onFrameProgress?: (encodedFrames: number) => void
+            ) => {
+              const maxAttempts = SVT_OOM_SAFE_TIERS.length + 1;
+              for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (outTarget !== nullSink) {
+                  await safeRemovePath(outTarget, 2);
+                }
+                try {
+                  await this.runTritiumPipedEncode(
+                    job,
+                    ffmpegBin,
+                    buildSingleFfPipeArgs(singleOomTier),
+                    svtBin,
+                    buildSingleSvtArgs(pass, outTarget, singleOomTier),
+                    totalFrames,
+                    effectiveSingleFps,
+                    range,
+                    { stagePrefix, onFrameProgress }
+                  );
+                  return;
+                } catch (err) {
+                  const errMsg = err instanceof Error ? err.message : String(err);
+                  if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && attempt < maxAttempts) {
+                    singleOomTier = nextSafeOomTier(singleOomTier, singleBudget);
+                    const nextCfg = getSvtTierConfig(singleBudget, singleOomTier);
+                    this.appendLog(
+                      'warn',
+                      'Tritium',
+                      `${stagePrefix} hit memory allocation limit — switching to low-RAM Tier ${singleOomTier} (--lp ${nextCfg.lp ?? 1}, --lookahead ${nextCfg.lookahead ?? 8}) and retrying (${attempt}/${maxAttempts - 1})...`
+                    );
+                    await new Promise((r) => setTimeout(r, 2000));
+                    continue;
+                  }
+                  throw err;
+                }
+              }
+            };
+
             try {
               if (isTritiumFull2PassVbr && targetVideoKbps) {
                 const midPct =
                   Math.round((singleStartPct + (95 - singleStartPct) * 0.4) * 10) / 10;
-                await this.runTritiumPipedEncode(
-                  job,
-                  ffmpegBin,
-                  ffPipeArgs,
-                  svtBin,
-                  buildSingleSvtArgs(1, nullSink),
-                  totalFrames,
-                  effectiveSingleFps,
+                await runSinglePassWithOomRetry(
+                  1,
+                  nullSink,
                   [singleStartPct, midPct],
-                  { stagePrefix: 'SVT-AV1-Tritium (Full Pass 1/2)' }
+                  'SVT-AV1-Tritium (Full Pass 1/2)'
                 );
                 if (job.status !== 'running') {
                   await safeRemovePath(videoIvfTmp, 2);
                   return;
                 }
-                await this.runTritiumPipedEncode(
-                  job,
-                  ffmpegBin,
-                  ffPipeArgs,
-                  svtBin,
-                  buildSingleSvtArgs(2, videoIvfTmp),
-                  totalFrames,
-                  effectiveSingleFps,
+                await runSinglePassWithOomRetry(
+                  2,
+                  videoIvfTmp,
                   [midPct, 95],
-                  {
-                    stagePrefix: 'SVT-AV1-Tritium (Full Pass 2/2)',
-                    onFrameProgress: handleSingleSizePoll,
-                  }
+                  'SVT-AV1-Tritium (Full Pass 2/2)',
+                  handleSingleSizePoll
                 );
               } else {
-                await this.runTritiumPipedEncode(
-                  job,
-                  ffmpegBin,
-                  ffPipeArgs,
-                  svtBin,
-                  buildSingleSvtArgs(null, videoIvfTmp),
-                  totalFrames,
-                  effectiveSingleFps,
+                await runSinglePassWithOomRetry(
+                  null,
+                  videoIvfTmp,
                   [singleStartPct, 95],
-                  {
-                    stagePrefix:
-                      singleGlobalCrf !== null
-                        ? `SVT-AV1-Tritium (Global CRF ${singleGlobalCrf})`
-                        : 'SVT-AV1-Tritium',
-                    onFrameProgress: handleSingleSizePoll,
-                  }
+                  singleGlobalCrf !== null
+                    ? `SVT-AV1-Tritium (Global CRF ${singleGlobalCrf})`
+                    : 'SVT-AV1-Tritium',
+                  handleSingleSizePoll
                 );
               }
             } finally {
