@@ -185,7 +185,7 @@ function resolveAppVersionMeta(): { version: string; displayVersion: string } {
       // continue to fallback
     }
   }
-  return { version: '2026.12.3', displayVersion: 'v2026-12.3' };
+  return { version: '2026.12.4', displayVersion: 'v2026-12.4' };
 }
 
 function resolveInstallDir(): string {

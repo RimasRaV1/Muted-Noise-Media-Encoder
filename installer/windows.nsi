@@ -1,10 +1,10 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2026.12.3"
+  !define APP_VERSION "2026.12.4"
 !endif
 !ifndef APP_DISPLAY_VERSION
-  !define APP_DISPLAY_VERSION "v2026-12.3"
+  !define APP_DISPLAY_VERSION "v2026-12.4"
 !endif
 
 Name "Muted Noise Media Encoder ${APP_DISPLAY_VERSION}"

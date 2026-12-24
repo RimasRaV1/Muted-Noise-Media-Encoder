@@ -1352,7 +1352,7 @@ export default function App() {
               {t.appTitle}
             </span>
             <span className="text-[11px] font-mono text-[#7C869B]">
-              {updateState?.currentDisplayVersion || 'v2026-12.3'}
+              {updateState?.currentDisplayVersion || 'v2026-12.4'}
             </span>
             {(updateState?.updateAvailable || updateState?.status === 'staged') && (
               <button

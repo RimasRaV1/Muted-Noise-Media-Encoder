@@ -1,6 +1,6 @@
 [package]
 name = "muted-noise-media-encoder"
-version = "2026.12.3"
+version = "2026.12.4"
 description = "Muted Noise Media Encoder — Tauri v2 Desktop Shell (Windows, macOS, Linux)"
 edition = "2021"
 

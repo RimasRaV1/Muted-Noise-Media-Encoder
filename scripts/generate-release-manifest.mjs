@@ -102,7 +102,7 @@ const args = parseArgs(process.argv.slice(2));
 const assetsDir = path.resolve(args['assets-dir'] || 'release-assets');
 const repo = args.repo || 'RimasRaV1/Muted-Noise-Media-Encoder';
 const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-const semverVersion = String(pkg.version || '2026.12.3');
+const semverVersion = String(pkg.version || '2026.12.4');
 const displayVersion = String(args.tag || pkg.displayVersion || `v${semverVersion}`);
 const tagName = String(args.tag || displayVersion);
 
