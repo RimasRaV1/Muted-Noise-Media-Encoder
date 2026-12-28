@@ -1,8 +1,8 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "2026.12.4",
-  "displayVersion": "v2026-12.4",
+  "version": "2026.12.5",
+  "displayVersion": "v2026-12.5",
   "license": "MIT",
   "type": "module",
   "scripts": {

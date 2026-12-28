@@ -5,6 +5,20 @@ Visi svarbiausi **Muted Noise Media Encoder** pakeitimai dokumentuojami šiame f
 
 ---
 
+## [v2026-12.5] — 2026-12-28
+
+### EN
+- **Self-Healing Segmented Video Stitching & Integrity Audit:** Added automatic bitstream integrity checks after every encoded video segment, on job resume, and before final stitching. If any segment is damaged, the encoder isolates and re-encodes only the affected segment while preserving all valid segments and already-encoded audio, with an automatic MKVToolNix lossless stitching fallback when needed.
+- **Auto-Updater Release Check Fix:** Fixed an issue where checking for application updates from GitHub Releases returned an HTTP 404 error due to an incompatible request header, and expanded trusted CDN redirect handling for reliable update delivery.
+- **Enhanced 4K Low-RAM Encoding Protection:** Refined memory budgeting and progressive fallback tiers for 4K 10-bit SVT-AV1-Tritium encoding, Global CRF calibration, and direct 2-pass encodes to prevent memory allocation failures on 16 GB systems.
+
+### LT
+- **Savaime atsistatantis segmentų sujungimas ir vientisumo patikra:** Pridėta automatinė vaizdo srauto vientisumo patikra po kiekvieno sukoduoto segmento, atnaujinant užduotį ir prieš galutinį sujungimą. Aptikus pažeistą segmentą, automatiškai perkoduojamas tik jis, išsaugant visus kitus sveikus segmentus bei jau sukoduotą garsą, o prireikus automatiškai pereinama prie MKVToolNix sujungimo be nuostolių.
+- **Pataisytas programos atnaujinimų tikrinimas:** Ištaisyta klaida, dėl kurios tikrinant naujausią programos versiją iš GitHub leidimų buvo gaunamas HTTP 404 atsakymas, bei praplėstas patikimų atsisiuntimo peradresavimų palaikymas.
+- **Sustiprinta 4K mažos atminties (RAM) apsauga:** Patikslintas atminties paskirstymas ir pakopinis saugus režimas 4K 10 bitų SVT-AV1-Tritium kodavimui, Global CRF kalibravimui ir tiesioginiam dviejų praėjimų kodavimui, kad 16 GB RAM sistemose nekiltų atminties trūkumo klaidų.
+
+---
+
 ## [v2026-12.4] — 2026-12-23
 
 ### EN

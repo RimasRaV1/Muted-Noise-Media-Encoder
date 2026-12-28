@@ -53,6 +53,200 @@ const execFileAsync = promisify(execFile);
 const OOM_ERROR_RE =
   /SvtMalloc\[fatal\]|allocate memory failed|out of memory|Cannot allocate memory|ENOMEM/i;
 
+const CORRUPT_MUX_ERROR_RE =
+  /corrupt input packet|Error when reformatting data of a packet|Invalid data found when processing input|Error submitting a packet to the muxer|Error muxing a packet/i;
+
+interface IvfChunkValidationResult {
+  valid: boolean;
+  frameCount: number;
+  bytes: number;
+  reason?: string;
+}
+
+/**
+ * Fast streaming binary validator for SVT-AV1 IVF chunks.
+ * Verifies the 32-byte DKIF/AV01 header, every 12-byte IVF frame record up to exact EOF,
+ * and every AV1 OBU header + LEB128 size inside each frame (matching FFmpeg ivfdec + matroskaenc).
+ */
+function validateIvfAv1Chunk(
+  filePath: string,
+  expectedMinFrames?: number
+): IvfChunkValidationResult {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    if (fileSize <= 512) {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: `file too small (${fileSize} B)` };
+    }
+
+    fd = fs.openSync(filePath, 'r');
+    const hdr = Buffer.allocUnsafe(32);
+    if (fs.readSync(fd, hdr, 0, 32, 0) < 32) {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: 'truncated IVF file header' };
+    }
+    if (hdr.toString('ascii', 0, 4) !== 'DKIF') {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: 'invalid IVF magic (missing DKIF)' };
+    }
+    const headerSize = hdr.readUInt16LE(6);
+    if (headerSize < 32 || headerSize > fileSize) {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: `invalid IVF header size (${headerSize})` };
+    }
+    const fourcc = hdr.toString('ascii', 8, 12);
+    if (fourcc !== 'AV01') {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: `unexpected IVF FourCC "${fourcc}"` };
+    }
+    const width = hdr.readUInt16LE(12);
+    const height = hdr.readUInt16LE(14);
+    if (width === 0 || height === 0) {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: `invalid dimensions (${width}x${height})` };
+    }
+
+    const frameHdr = Buffer.allocUnsafe(12);
+    let frameBuf = Buffer.allocUnsafe(256 * 1024);
+    let pos = headerSize;
+    let frameCount = 0;
+
+    while (pos < fileSize) {
+      if (pos + 12 > fileSize) {
+        return {
+          valid: false,
+          frameCount,
+          bytes: fileSize,
+          reason: `truncated IVF frame header at frame #${frameCount}`,
+        };
+      }
+      if (fs.readSync(fd, frameHdr, 0, 12, pos) < 12) {
+        return {
+          valid: false,
+          frameCount,
+          bytes: fileSize,
+          reason: `short read on IVF frame header at frame #${frameCount}`,
+        };
+      }
+      const frameSize = frameHdr.readUInt32LE(0);
+      if (frameSize === 0) {
+        return {
+          valid: false,
+          frameCount,
+          bytes: fileSize,
+          reason: `zero-length IVF frame at frame #${frameCount}`,
+        };
+      }
+      const payloadStart = pos + 12;
+      if (payloadStart + frameSize > fileSize) {
+        return {
+          valid: false,
+          frameCount,
+          bytes: fileSize,
+          reason: `truncated IVF frame #${frameCount} (declares ${frameSize} B, only ${fileSize - payloadStart} B remain)`,
+        };
+      }
+      if (frameSize > frameBuf.length) {
+        frameBuf = Buffer.allocUnsafe(frameSize);
+      }
+      const bytesRead = fs.readSync(fd, frameBuf, 0, frameSize, payloadStart);
+      if (bytesRead < frameSize) {
+        return {
+          valid: false,
+          frameCount,
+          bytes: fileSize,
+          reason: `short read on IVF frame #${frameCount} payload`,
+        };
+      }
+
+      // Walk every AV1 OBU inside the frame payload (AV1 Spec 5.3.1 / FFmpeg ff_av1_filter_obus_buf)
+      let p = 0;
+      while (p < frameSize) {
+        const obuHeader = frameBuf[p++];
+        if ((obuHeader & 0x80) !== 0) {
+          return {
+            valid: false,
+            frameCount,
+            bytes: fileSize,
+            reason: `corrupt AV1 OBU forbidden bit at frame #${frameCount} (byte ${p - 1})`,
+          };
+        }
+        const obuExtensionFlag = (obuHeader & 0x04) !== 0;
+        const obuHasSizeField = (obuHeader & 0x02) !== 0;
+        if (obuExtensionFlag) {
+          if (p >= frameSize) {
+            return {
+              valid: false,
+              frameCount,
+              bytes: fileSize,
+              reason: `truncated AV1 OBU extension header at frame #${frameCount}`,
+            };
+          }
+          p++;
+        }
+        if (!obuHasSizeField) {
+          p = frameSize;
+          break;
+        }
+        let obuSize = 0;
+        let lebBytes = 0;
+        let more = true;
+        while (more) {
+          if (p >= frameSize || lebBytes >= 8) {
+            return {
+              valid: false,
+              frameCount,
+              bytes: fileSize,
+              reason: `invalid LEB128 AV1 OBU size at frame #${frameCount}`,
+            };
+          }
+          const b = frameBuf[p++];
+          obuSize += (b & 0x7f) * 2 ** (lebBytes * 7);
+          more = (b & 0x80) !== 0;
+          lebBytes++;
+        }
+        if (p + obuSize > frameSize) {
+          return {
+            valid: false,
+            frameCount,
+            bytes: fileSize,
+            reason: `AV1 OBU payload overrun at frame #${frameCount} (${obuSize} B exceeds frame boundary)`,
+          };
+        }
+        p += obuSize;
+      }
+
+      pos = payloadStart + frameSize;
+      frameCount++;
+    }
+
+    if (frameCount === 0) {
+      return { valid: false, frameCount: 0, bytes: fileSize, reason: 'IVF contains 0 video frames' };
+    }
+    if (expectedMinFrames && expectedMinFrames >= 10 && frameCount < Math.floor(expectedMinFrames * 0.5)) {
+      return {
+        valid: false,
+        frameCount,
+        bytes: fileSize,
+        reason: `truncated chunk frame count (${frameCount} frames vs expected ~${expectedMinFrames})`,
+      };
+    }
+
+    return { valid: true, frameCount, bytes: fileSize };
+  } catch (err) {
+    return {
+      valid: false,
+      frameCount: 0,
+      bytes: 0,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 interface SvtOomTier {
   lp: number;
   lookahead: number;
@@ -4569,10 +4763,11 @@ while ($true) { Start-Sleep -Seconds 30 }
                 }
               }
 
-              // Scan disk to verify which chunks are already safely completed
+              // Scan disk to verify which chunks are already safely completed & bitstream-intact
               const completedSet = new Set<number>();
               let completedFrames = 0;
               let completedChunkBytes = 0;
+              const corruptCachedChunks: Array<{ segNum: number; reason: string }> = [];
               for (const seg of segments) {
                 const chunkPath = path.join(chunksDir, getChunkFileName(seg.index));
                 const chunkTmp = path.join(
@@ -4581,13 +4776,31 @@ while ($true) { Start-Sleep -Seconds 30 }
                 );
                 await safeRemovePath(chunkTmp, 2);
                 if (segCfg.autoResume && fs.existsSync(chunkPath)) {
-                  const chunkSize = fs.statSync(chunkPath).size;
-                  if (chunkSize > 512) {
+                  const ivfCheck = validateIvfAv1Chunk(chunkPath, seg.frameCount * fpsMultiplier);
+                  if (ivfCheck.valid) {
                     completedSet.add(seg.index);
                     completedFrames += seg.frameCount * fpsMultiplier;
-                    completedChunkBytes += chunkSize;
+                    completedChunkBytes += ivfCheck.bytes;
+                  } else {
+                    corruptCachedChunks.push({
+                      segNum: seg.index + 1,
+                      reason: ivfCheck.reason || 'corrupt IVF bitstream',
+                    });
+                    await safeRemovePath(chunkPath, 2);
                   }
                 }
+              }
+
+              if (corruptCachedChunks.length > 0) {
+                const summary = corruptCachedChunks
+                  .slice(0, 6)
+                  .map((c) => `#${c.segNum} (${c.reason})`)
+                  .join(', ');
+                this.appendLog(
+                  'warn',
+                  'Recovery',
+                  `Integrity audit removed ${corruptCachedChunks.length} damaged cached segment(s): ${summary} — preserving ${completedSet.size} valid segment(s) and re-encoding only the damaged one(s).`
+                );
               }
 
               checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
@@ -4769,6 +4982,7 @@ while ($true) { Start-Sleep -Seconds 30 }
               >();
               const pendingQueue: SegmentPlanItem[] = [...pendingSegments];
               const oomRetryCount = new Map<number, number>();
+              const corruptRetryCount = new Map<number, number>();
               const aliveWorkerSlots = new Set<number>(
                 Array.from({ length: workerCount }, (_, slot) => slot)
               );
@@ -5188,10 +5402,13 @@ while ($true) { Start-Sleep -Seconds 30 }
                         break;
                       }
 
-                      const finalChunkSize = fs.existsSync(chunkTmp) ? fs.statSync(chunkTmp).size : 0;
-                      if (finalChunkSize <= 512) {
-                        throw new Error(`Segment #${seg.index + 1} produced empty or corrupt IVF output.`);
+                      const ivfCheck = validateIvfAv1Chunk(chunkTmp, expectedChunkFrames);
+                      if (!ivfCheck.valid) {
+                        throw new Error(
+                          `CORRUPT_IVF_CHUNK: Segment #${seg.index + 1} failed IVF/AV1 integrity check (${ivfCheck.reason || 'corrupt bitstream'}).`
+                        );
                       }
+                      const finalChunkSize = ivfCheck.bytes;
                       fs.renameSync(chunkTmp, chunkPath);
 
                       completedSet.add(seg.index);
@@ -5269,7 +5486,21 @@ while ($true) { Start-Sleep -Seconds 30 }
                       const prevRetries = oomRetryCount.get(seg.index) ?? 0;
 
                       const maxOomRetries = SVT_OOM_SAFE_TIERS.length + 1;
-                      if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && prevRetries < maxOomRetries) {
+                      const prevCorruptRetries = corruptRetryCount.get(seg.index) ?? 0;
+                      if (
+                        job.status === 'running' &&
+                        errMsg.includes('CORRUPT_IVF_CHUNK') &&
+                        prevCorruptRetries < 2
+                      ) {
+                        const nextRetry = prevCorruptRetries + 1;
+                        corruptRetryCount.set(seg.index, nextRetry);
+                        this.appendLog(
+                          'warn',
+                          'Segments',
+                          `Seg #${seg.index + 1} produced corrupt IVF/AV1 output (${errMsg.replace(/^CORRUPT_IVF_CHUNK:\s*/i, '')}) — discarding and re-encoding cleanly (${nextRetry}/2)...`
+                        );
+                        pendingQueue.unshift(seg);
+                      } else if (job.status === 'running' && OOM_ERROR_RE.test(errMsg) && prevRetries < maxOomRetries) {
                         const nextRetry = prevRetries + 1;
                         oomRetryCount.set(seg.index, nextRetry);
                         oomSafeTier = nextSafeOomTier(oomSafeTier, memBudget);
@@ -5303,59 +5534,233 @@ while ($true) { Start-Sleep -Seconds 30 }
                 }
               };
 
-              await Promise.all(
-                Array.from({ length: workerCount }, (_, slot) => workerLoop(slot))
-              );
-
-              if (job.status !== 'running') return;
-              if (poolError) throw poolError;
-
-              // Stage 3: Verify all chunks, write chunks.txt, lossless concat + atomic final mux
-              const concatLines: string[] = [];
-              for (const seg of segments) {
-                const fName = getChunkFileName(seg.index);
-                const fullChunk = path.join(chunksDir, fName);
-                if (!fs.existsSync(fullChunk) || fs.statSync(fullChunk).size <= 512) {
-                  throw new Error(`Missing verified segment file: ${fName}`);
+              // Stage 2 + Stage 3 with automatic corrupt-chunk isolation & selective repair
+              for (let repairPass = 0; repairPass < 2; repairPass++) {
+                if (pendingQueue.length > 0) {
+                  poolError = null;
+                  aliveWorkerSlots.clear();
+                  for (let slot = 0; slot < workerCount; slot++) {
+                    aliveWorkerSlots.add(slot);
+                  }
+                  await Promise.all(
+                    Array.from({ length: workerCount }, (_, slot) => workerLoop(slot))
+                  );
+                  if (job.status !== 'running') return;
+                  if (poolError) throw poolError;
                 }
-                concatLines.push(`file 'chunks/${fName}'`);
-              }
 
-              const chunksTxtPath = path.join(asciiTempDir, 'chunks.txt');
-              fs.writeFileSync(chunksTxtPath, `${concatLines.join('\n')}\n`, 'utf8');
+                // Stage 3a: Binary IVF/AV1 OBU verification across all chunks before stitching
+                const concatLines: string[] = [];
+                const binaryBadSegs: Array<{ seg: SegmentPlanItem; reason: string }> = [];
+                for (const seg of segments) {
+                  const fName = getChunkFileName(seg.index);
+                  const fullChunk = path.join(chunksDir, fName);
+                  const ivfCheck = validateIvfAv1Chunk(fullChunk, seg.frameCount * fpsMultiplier);
+                  if (!ivfCheck.valid) {
+                    binaryBadSegs.push({
+                      seg,
+                      reason: ivfCheck.reason || 'missing or corrupt IVF chunk',
+                    });
+                  } else {
+                    concatLines.push(`file 'chunks/${fName}'`);
+                  }
+                }
 
-              await safeRemovePath(finalTmpOut, 2);
-              const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(2);
-              const concatMuxArgs = [
-                '-y',
-                '-f',
-                'concat',
-                '-safe',
-                '0',
-                '-i',
-                chunksTxtPath,
-                '-i',
-                cfg.inputPath,
-                ...extraInputArgs,
-                '-map',
-                '0:v:0',
-                '-c:v',
-                'copy',
-                ...hdrContainerArgs,
-                ...this.buildAudioSubtitleChapterArgs(cfg, 1, inputIdxMap),
-                finalTmpOut,
-              ];
-              await this.spawnTrackedProcess(job, ffmpegBin, concatMuxArgs, cfg.probe?.durationSec ?? 0, {
-                stageLabel: `Stitching ${segments.length} segments & muxing...`,
-                progressRange: [95, 99],
-                taskId: 'mux',
-                taskKind: 'mux',
-                taskLabel: `${cfg.container.toUpperCase()} Stitch & Mux (${segments.length} seg)`,
-              });
-              if (job.status === 'running') {
-                await commitFinalOutput();
+                if (binaryBadSegs.length > 0) {
+                  if (repairPass === 0) {
+                    for (const { seg } of binaryBadSegs) {
+                      const badPath = path.join(chunksDir, getChunkFileName(seg.index));
+                      const badSize = fs.existsSync(badPath) ? fs.statSync(badPath).size : 0;
+                      await safeRemovePath(badPath, 2);
+                      if (completedSet.delete(seg.index)) {
+                        completedFrames = Math.max(0, completedFrames - seg.frameCount * fpsMultiplier);
+                        completedChunkBytes = Math.max(0, completedChunkBytes - badSize);
+                      }
+                      pendingQueue.push(seg);
+                    }
+                    checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+                    writeCheckpoint();
+                    this.appendLog(
+                      'warn',
+                      'Recovery',
+                      `Pre-stitch integrity check isolated ${binaryBadSegs.length} damaged segment(s) (${binaryBadSegs.map((b) => `#${b.seg.index + 1}: ${b.reason}`).join(', ')}) — re-encoding ONLY those segment(s) while keeping ${completedSet.size}/${segments.length} valid segment(s).`
+                    );
+                    continue;
+                  }
+                  throw new Error(
+                    `Segment integrity verification failed after repair: ${binaryBadSegs.map((b) => `#${b.seg.index + 1} (${b.reason})`).join(', ')}`
+                  );
+                }
+
+                // Stage 3b: Write chunks.txt & run lossless concat + atomic final mux
+                const chunksTxtPath = path.join(asciiTempDir, 'chunks.txt');
+                fs.writeFileSync(chunksTxtPath, `${concatLines.join('\n')}\n`, 'utf8');
+
+                await safeRemovePath(finalTmpOut, 2);
+                const { extraInputArgs, inputIdxMap } = buildPreEncodedAudioInputs(2);
+                const concatMuxArgs = [
+                  '-y',
+                  '-f',
+                  'concat',
+                  '-safe',
+                  '0',
+                  '-i',
+                  chunksTxtPath,
+                  '-i',
+                  cfg.inputPath,
+                  ...extraInputArgs,
+                  '-map',
+                  '0:v:0',
+                  '-c:v',
+                  'copy',
+                  ...hdrContainerArgs,
+                  ...this.buildAudioSubtitleChapterArgs(cfg, 1, inputIdxMap),
+                  finalTmpOut,
+                ];
+
+                try {
+                  await this.spawnTrackedProcess(job, ffmpegBin, concatMuxArgs, cfg.probe?.durationSec ?? 0, {
+                    stageLabel: `Stitching ${segments.length} segments & muxing...`,
+                    progressRange: [95, 99],
+                    taskId: 'mux',
+                    taskKind: 'mux',
+                    taskLabel: `${cfg.container.toUpperCase()} Stitch & Mux (${segments.length} seg)`,
+                  });
+                  if (job.status === 'running') {
+                    await commitFinalOutput();
+                  }
+                  segmentedCompleted = true;
+                  break;
+                } catch (stitchErr) {
+                  const stitchMsg = stitchErr instanceof Error ? stitchErr.message : String(stitchErr);
+                  if (job.status !== 'running' || !CORRUPT_MUX_ERROR_RE.test(stitchMsg)) {
+                    throw stitchErr;
+                  }
+
+                  // Stage 3c: Deep per-chunk FFmpeg Matroska packet audit to pinpoint exact bad chunk(s)
+                  this.appendLog(
+                    'warn',
+                    'Recovery',
+                    `Final stitch reported a corrupt video packet — auditing all ${segments.length} chunks individually to isolate any damaged segment(s) without losing completed work...`
+                  );
+                  await safeRemovePath(finalTmpOut, 2);
+
+                  // Prioritize checking the chunk near any reported frame= offset first
+                  const frameMatch = stitchMsg.match(/frame=\s*(\d+)/i);
+                  const reportedFrame = frameMatch ? Number(frameMatch[1]) : -1;
+                  const auditOrder = [...segments].sort((a, b) => {
+                    if (reportedFrame < 0) return a.index - b.index;
+                    const aStart = a.startFrame * fpsMultiplier;
+                    const aEnd = a.endFrame * fpsMultiplier;
+                    const bStart = b.startFrame * fpsMultiplier;
+                    const bEnd = b.endFrame * fpsMultiplier;
+                    const aDist = reportedFrame >= aStart && reportedFrame <= aEnd ? 0 : Math.abs(reportedFrame - aStart);
+                    const bDist = reportedFrame >= bStart && reportedFrame <= bEnd ? 0 : Math.abs(reportedFrame - bStart);
+                    return aDist - bDist;
+                  });
+
+                  const muxBadSegs: Array<{ seg: SegmentPlanItem; err: string }> = [];
+                  const auditBatchSize = 4;
+                  for (let i = 0; i < auditOrder.length && job.status === 'running'; i += auditBatchSize) {
+                    const batch = auditOrder.slice(i, i + auditBatchSize);
+                    const results = await Promise.all(
+                      batch.map(async (seg) => {
+                        const fullChunk = path.join(chunksDir, getChunkFileName(seg.index));
+                        const probeRes = await this.probeIvfChunkMuxable(ffmpegBin, fullChunk);
+                        return { seg, probeRes };
+                      })
+                    );
+                    for (const { seg, probeRes } of results) {
+                      if (!probeRes.ok) {
+                        muxBadSegs.push({ seg, err: probeRes.error });
+                      }
+                    }
+                  }
+                  if (job.status !== 'running') return;
+
+                  if (muxBadSegs.length > 0 && repairPass === 0) {
+                    muxBadSegs.sort((a, b) => a.seg.index - b.seg.index);
+                    for (const { seg } of muxBadSegs) {
+                      const badPath = path.join(chunksDir, getChunkFileName(seg.index));
+                      const badSize = fs.existsSync(badPath) ? fs.statSync(badPath).size : 0;
+                      await safeRemovePath(badPath, 2);
+                      if (completedSet.delete(seg.index)) {
+                        completedFrames = Math.max(0, completedFrames - seg.frameCount * fpsMultiplier);
+                        completedChunkBytes = Math.max(0, completedChunkBytes - badSize);
+                      }
+                      pendingQueue.push(seg);
+                    }
+                    checkpoint.completedChunks = Array.from(completedSet).sort((a, b) => a - b);
+                    writeCheckpoint();
+                    this.appendLog(
+                      'warn',
+                      'Recovery',
+                      `Isolated ${muxBadSegs.length} damaged segment(s) (${muxBadSegs.map((b) => `#${b.seg.index + 1}`).join(', ')}) — automatically re-encoding ONLY those segment(s) and preserving ${completedSet.size}/${segments.length} valid segment(s).`
+                    );
+                    continue;
+                  }
+
+                  // If every single chunk verified valid individually, fall back to MKVToolNix (mkvmerge)
+                  // lossless stitching for MKV outputs to bypass FFmpeg's IVF concat demuxer quirk.
+                  const mkvmergeBin = getToolBinaryPath('mkvmerge');
+                  if (
+                    muxBadSegs.length === 0 &&
+                    cfg.container === 'mkv' &&
+                    fs.existsSync(mkvmergeBin)
+                  ) {
+                    this.appendLog(
+                      'warn',
+                      'Recovery',
+                      `All ${segments.length} chunks verified valid individually — switching to MKVToolNix (mkvmerge) lossless video stitching...`
+                    );
+                    const stitchedVideoMkv = path.join(asciiTempDir, 'stitched_video.tmp.mkv');
+                    const mkvOptPath = path.join(asciiTempDir, 'mkvmerge_stitch.json');
+                    await safeRemovePath(stitchedVideoMkv, 2);
+                    const mkvOptArgs: string[] = ['-o', stitchedVideoMkv];
+                    for (let idx = 0; idx < segments.length; idx++) {
+                      const fullChunk = path.join(chunksDir, getChunkFileName(segments[idx].index));
+                      mkvOptArgs.push(idx === 0 ? fullChunk : `+${fullChunk}`);
+                    }
+                    fs.writeFileSync(mkvOptPath, JSON.stringify(mkvOptArgs, null, 2), 'utf8');
+                    try {
+                      await this.runMkvmergeStitch(job, mkvmergeBin, mkvOptPath, stitchedVideoMkv, segments.length);
+                      if (job.status !== 'running') return;
+                      const mkvMuxArgs = [
+                        '-y',
+                        '-i',
+                        stitchedVideoMkv,
+                        '-i',
+                        cfg.inputPath,
+                        ...extraInputArgs,
+                        '-map',
+                        '0:v:0',
+                        '-c:v',
+                        'copy',
+                        ...hdrContainerArgs,
+                        ...this.buildAudioSubtitleChapterArgs(cfg, 1, inputIdxMap),
+                        finalTmpOut,
+                      ];
+                      await this.spawnTrackedProcess(job, ffmpegBin, mkvMuxArgs, cfg.probe?.durationSec ?? 0, {
+                        stageLabel: `Muxing stitched MKV (${segments.length} segments)...`,
+                        progressRange: [97, 99],
+                        taskId: 'mux',
+                        taskKind: 'mux',
+                        taskLabel: `MKV Final Mux (${segments.length} seg)`,
+                      });
+                      if (job.status === 'running') {
+                        await commitFinalOutput();
+                      }
+                      segmentedCompleted = true;
+                      break;
+                    } finally {
+                      await safeRemovePath(stitchedVideoMkv, 2);
+                      await safeRemovePath(mkvOptPath, 2);
+                    }
+                  }
+
+                  throw stitchErr;
+                }
               }
-              segmentedCompleted = true;
             }
           }
 
@@ -5977,6 +6382,111 @@ while ($true) { Start-Sleep -Seconds 30 }
       this.saveSessionToDisk(true);
       this.broadcastQueue();
     }
+  }
+
+  private probeIvfChunkMuxable(
+    ffmpegBin: string,
+    chunkPath: string
+  ): Promise<{ ok: boolean; error: string }> {
+    return new Promise((resolve) => {
+      if (!fs.existsSync(chunkPath)) {
+        resolve({ ok: false, error: 'chunk file missing' });
+        return;
+      }
+      const child = spawn(
+        ffmpegBin,
+        ['-v', 'error', '-hide_banner', '-i', chunkPath, '-map', '0:v:0', '-c:v', 'copy', '-f', 'matroska', '-'],
+        { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
+      );
+      this.registerChild(child);
+      let stderrBuf = '';
+      child.stderr.on('data', (d: Buffer) => {
+        stderrBuf = (stderrBuf + d.toString('utf8')).slice(-1200);
+      });
+      child.on('error', (err) => {
+        this.unregisterChild(child);
+        resolve({ ok: false, error: err.message });
+      });
+      child.on('close', (code) => {
+        this.unregisterChild(child);
+        const cleanErr = stripAnsi(stderrBuf).trim();
+        const ok = code === 0 && !CORRUPT_MUX_ERROR_RE.test(cleanErr);
+        resolve({ ok, error: cleanErr || (code === 0 ? '' : `ffmpeg exited with code ${code}`) });
+      });
+    });
+  }
+
+  private runMkvmergeStitch(
+    job: QueueJob,
+    mkvmergeBin: string,
+    optFilePath: string,
+    outputMkvPath: string,
+    segmentCount: number
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const args = [`@${optFilePath}`];
+      this.appendLog('cmd', path.basename(mkvmergeBin), `${mkvmergeBin} @${path.basename(optFilePath)}`);
+      job.overallStage = `Stitching ${segmentCount} segments (mkvmerge)...`;
+      job.currentStage = job.overallStage;
+      job.activeTasks = [
+        {
+          id: 'mux-mkvmerge',
+          kind: 'mux',
+          label: `MKVToolNix Stitch (${segmentCount} seg)`,
+          progress: 0,
+        },
+      ];
+      this.broadcastQueue();
+
+      const child = spawn(mkvmergeBin, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.registerChild(child);
+
+      let outBuf = '';
+      let errBuf = '';
+      const handleOut = (chunk: Buffer) => {
+        const text = stripAnsi(chunk.toString('utf8'));
+        outBuf = (outBuf + text).slice(-2000);
+        const matches = [...text.matchAll(/Progress:\s*(\d+)%/gi)];
+        if (matches.length > 0) {
+          const pct = Math.min(100, Number(matches[matches.length - 1][1]));
+          job.progress = Math.max(job.progress, Math.round((95 + (pct / 100) * 2) * 10) / 10);
+          if (job.activeTasks && job.activeTasks[0]) {
+            job.activeTasks[0].progress = pct;
+          }
+          this.broadcastQueue();
+        }
+      };
+      child.stdout.on('data', handleOut);
+      child.stderr.on('data', (d: Buffer) => {
+        errBuf = (errBuf + stripAnsi(d.toString('utf8'))).slice(-2000);
+      });
+      child.on('error', (err) => {
+        this.unregisterChild(child);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        this.unregisterChild(child);
+        if (job.status === 'cancelled' || job.status === 'paused') {
+          resolve();
+          return;
+        }
+        // mkvmerge exits 0 on clean success, 1 on non-fatal warnings, 2 on fatal error
+        const okOutput = fs.existsSync(outputMkvPath) && fs.statSync(outputMkvPath).size > 1024;
+        if ((code === 0 || code === 1) && okOutput) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `mkvmerge stitch failed with code ${code}: ${(errBuf || outBuf).trim().slice(-400)}`
+            )
+          );
+        }
+      });
+    });
   }
 
   private spawnTrackedProcess(

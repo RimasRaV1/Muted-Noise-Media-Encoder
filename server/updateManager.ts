@@ -21,6 +21,7 @@ const ALLOWED_UPDATE_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
 ]);
 
 const VALID_POLICIES = new Set<UpdatePolicy>(['auto_on_restart', 'manual_confirm', 'disabled']);
@@ -185,7 +186,7 @@ function resolveAppVersionMeta(): { version: string; displayVersion: string } {
       // continue to fallback
     }
   }
-  return { version: '2026.12.4', displayVersion: 'v2026-12.4' };
+  return { version: '2026.12.5', displayVersion: 'v2026-12.5' };
 }
 
 function resolveInstallDir(): string {
@@ -441,9 +442,11 @@ export class AppUpdateManager {
     this.emitState();
 
     try {
+      // Note: GitHub's /releases/download/<tag>/<asset> endpoint returns HTTP 404
+      // if Accept: application/json is sent; use Accept: */* so GitHub redirects cleanly to the CDN asset.
       const resp = await fetchUpdateUrl(LATEST_MANIFEST_URL, {
         'User-Agent': `Muted-Noise-Media-Encoder/${this.state.currentVersion}`,
-        Accept: 'application/json',
+        Accept: '*/*',
         'Cache-Control': 'no-cache',
       });
 
@@ -659,6 +662,7 @@ export class AppUpdateManager {
     try {
       const resp = await fetchUpdateUrl(asset.url, {
         'User-Agent': `Muted-Noise-Media-Encoder/${this.state.currentVersion}`,
+        Accept: '*/*',
       });
       if (!resp.body) {
         throw new Error('Empty download stream from update server');
